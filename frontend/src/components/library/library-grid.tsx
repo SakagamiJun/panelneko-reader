@@ -1,10 +1,26 @@
-import { useEffect, useState } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import { BookImage, Globe, Loader2, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { MangaCard } from "@/components/library/manga-card";
 import type { LibraryManga, LibrarySource, MangaOnlineLink } from "@/lib/contracts";
+
+export interface LibraryScrollSnapshot {
+  scrollOffset: number;
+  columns: number;
+  measurementsCache: VirtualItem[];
+  anchorMangaId?: string;
+}
+
+function computeLibraryColumns(width: number): number {
+  if (width >= 3840) return 12;
+  if (width >= 2560) return 8;
+  if (width >= 1920) return 6;
+  if (width >= 1280) return 4;
+  if (width >= 768) return 3;
+  return 2;
+}
 
 export interface LibraryGridProps {
   items: LibraryManga[];
@@ -26,6 +42,8 @@ export interface LibraryGridProps {
   onToggleAutoFollow?: (mangaID: string) => void;
   onOpenOnlineSearch?: (query: string) => void;
   onlineSearchEnabled?: boolean;
+  initialScrollSnapshot?: LibraryScrollSnapshot;
+  onSaveScrollSnapshot?: (snapshot: LibraryScrollSnapshot) => void;
 }
 
 export function LibraryGrid({
@@ -48,23 +66,39 @@ export function LibraryGrid({
   onToggleAutoFollow,
   onOpenOnlineSearch,
   onlineSearchEnabled,
+  initialScrollSnapshot,
+  onSaveScrollSnapshot,
 }: LibraryGridProps) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
-  const [columns, setColumns] = useState(1);
+  const [columns, setColumns] = useState<number>(() => {
+    if (initialScrollSnapshot && initialScrollSnapshot.columns > 0) {
+      return initialScrollSnapshot.columns;
+    }
+    return typeof window !== "undefined" ? computeLibraryColumns(window.innerWidth) : 2;
+  });
+
+  const handleScrollRef = useCallback((node: HTMLDivElement | null) => {
+    scrollRef.current = node;
+    setScrollEl(node);
+  }, []);
+
+  const hasRestoredScrollRef = useRef(false);
+  const pendingColumnRestoreRef = useRef<{
+    anchorMangaId?: string;
+    fallbackOffset: number;
+  } | null>(null);
 
   const sourceMap = new Map((sources ?? []).map((s) => [s.id, s.name]));
   const showSourceBadge = (sources?.length ?? 0) > 1;
 
   useEffect(() => {
     if (!scrollEl) return;
-    const observer = new ResizeObserver((entries) => {
-      const width = entries[0].contentRect.width;
-      if (width >= 3840) setColumns(12);
-      else if (width >= 2560) setColumns(8);
-      else if (width >= 1920) setColumns(6);
-      else if (width >= 1280) setColumns(4);
-      else if (width >= 768) setColumns(3);
-      else setColumns(2);
+    const observer = new ResizeObserver(() => {
+      const width = scrollEl.clientWidth;
+      if (width <= 0) return;
+      const nextColumns = computeLibraryColumns(width);
+      setColumns((prev) => (prev === nextColumns ? prev : nextColumns));
     });
     observer.observe(scrollEl);
     return () => observer.disconnect();
@@ -73,10 +107,98 @@ export function LibraryGrid({
   const rowCount = Math.ceil(items.length / columns);
   const virtualizer = useVirtualizer({
     count: rowCount,
-    getScrollElement: () => scrollEl,
+    getScrollElement: () => scrollRef.current,
     estimateSize: () => 320,
     overscan: 2,
+    initialOffset: initialScrollSnapshot?.scrollOffset ?? 0,
+    initialMeasurementsCache: initialScrollSnapshot?.measurementsCache,
   });
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    if (pendingColumnRestoreRef.current) {
+      const { anchorMangaId, fallbackOffset } = pendingColumnRestoreRef.current;
+      pendingColumnRestoreRef.current = null;
+      hasRestoredScrollRef.current = true;
+
+      if (anchorMangaId) {
+        const anchorIndex = items.findIndex((item) => item.id === anchorMangaId);
+        if (anchorIndex >= 0) {
+          virtualizer.scrollToIndex(Math.floor(anchorIndex / columns), { align: "start" });
+          return;
+        }
+      }
+      el.scrollTop = fallbackOffset;
+      return;
+    }
+
+    if (hasRestoredScrollRef.current) return;
+
+    const measuredWidth = el.clientWidth;
+    const measuredColumns = measuredWidth > 0 ? computeLibraryColumns(measuredWidth) : columns;
+
+    if (!initialScrollSnapshot || initialScrollSnapshot.scrollOffset <= 0) {
+      hasRestoredScrollRef.current = true;
+      if (measuredColumns !== columns) {
+        setColumns(measuredColumns);
+      }
+      return;
+    }
+
+    if (measuredColumns !== columns) {
+      pendingColumnRestoreRef.current = {
+        anchorMangaId: initialScrollSnapshot.anchorMangaId,
+        fallbackOffset: initialScrollSnapshot.scrollOffset,
+      };
+      setColumns(measuredColumns);
+      return;
+    }
+
+    el.scrollTop = initialScrollSnapshot.scrollOffset;
+    hasRestoredScrollRef.current = true;
+  }, [scrollEl, columns, items, initialScrollSnapshot, virtualizer]);
+
+  const latestSnapshotContextRef = useRef({
+    items,
+    columns,
+    virtualizer,
+    onSaveScrollSnapshot,
+  });
+  latestSnapshotContextRef.current = {
+    items,
+    columns,
+    virtualizer,
+    onSaveScrollSnapshot,
+  };
+
+  useLayoutEffect(() => {
+    return () => {
+      const el = scrollRef.current;
+      const {
+        items: currentItems,
+        columns: currentColumns,
+        virtualizer: currentVirtualizer,
+        onSaveScrollSnapshot: saveSnapshot,
+      } = latestSnapshotContextRef.current;
+      if (!el || !saveSnapshot || !hasRestoredScrollRef.current) return;
+
+      const scrollOffset = el.scrollTop;
+      const virtualItems = currentVirtualizer.getVirtualItems();
+      const firstVisibleRow =
+        virtualItems.find((row) => row.end > scrollOffset) ?? virtualItems[0];
+      const anchorIndex = firstVisibleRow ? firstVisibleRow.index * currentColumns : 0;
+      const anchorMangaId = currentItems[anchorIndex]?.id;
+
+      saveSnapshot({
+        scrollOffset,
+        columns: currentColumns,
+        measurementsCache: currentVirtualizer.takeSnapshot(),
+        anchorMangaId,
+      });
+    };
+  }, []);
 
   const { t } = useTranslation();
 
@@ -166,7 +288,7 @@ export function LibraryGrid({
   }
 
   return (
-    <div ref={setScrollEl} className="h-full overflow-y-auto p-3 sm:p-4 relative">
+    <div ref={handleScrollRef} className="h-full overflow-y-auto p-3 sm:p-4 relative">
       <div
         style={{
           height: `${virtualizer.getTotalSize()}px`,

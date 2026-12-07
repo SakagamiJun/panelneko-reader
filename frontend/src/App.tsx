@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Folder, Loader2, RefreshCw } from "lucide-react";
 import { AppHeader } from "@/components/app-header";
-import { LibraryGrid } from "@/components/library/library-grid";
+import { LibraryGrid, type LibraryScrollSnapshot } from "@/components/library/library-grid";
 import { SettingsDialog, type SettingsTab } from "@/components/sections/settings-dialog";
 import { OnlineSearchDialog } from "@/components/sections/online-search-dialog";
 import { MangaBatchLinkDialog } from "@/components/sections/manga-batch-link-dialog";
@@ -53,6 +53,14 @@ export default function App() {
   const [batchLinkOpen, setBatchLinkOpen] = useState(false);
   const prevOfflineSourcesCountRef = useRef<number | null>(null);
   const hasCheckedStartupRef = useRef(false);
+  const libraryScrollSnapshotsRef = useRef<Map<string, LibraryScrollSnapshot>>(new Map());
+
+  const getCollectionViewKey = (collectionPath: string, sourceID?: string | null) =>
+    `collection:${sourceID || "default"}::${collectionPath}`;
+
+  const libraryViewKey = selectedCollectionPath
+    ? getCollectionViewKey(selectedCollectionPath, selectedCollectionSourceID)
+    : "main";
 
   const settingsQuery = useQuery({
     queryKey: ["settings"],
@@ -718,6 +726,7 @@ export default function App() {
           <div className="flex flex-col h-full w-full overflow-hidden">
             <div className="flex-1 min-h-0 overflow-hidden">
               <LibraryGrid
+                key={libraryViewKey}
                 items={filteredItems}
                 totalItemsCount={displayedItems.length}
                 searchQuery={searchQuery}
@@ -735,8 +744,12 @@ export default function App() {
                   setSelectedLibraryID(id);
                 }}
                 onOpenCollection={(collectionPath, sourceID) => {
+                  const normalizedSourceID = sourceID || "default";
+                  libraryScrollSnapshotsRef.current.delete(
+                    getCollectionViewKey(collectionPath, normalizedSourceID)
+                  );
                   setSelectedCollectionPath(collectionPath);
-                  setSelectedCollectionSourceID(sourceID || "default");
+                  setSelectedCollectionSourceID(normalizedSourceID);
                 }}
                 onOpenSettings={() => openSettingsWithTab("general")}
                 onTogglePin={(id) => togglePinMutation.mutate(id)}
@@ -754,6 +767,10 @@ export default function App() {
                 onToggleAutoFollow={handleToggleAutoFollow}
                 onOpenOnlineSearch={handleOpenOnlineSearchForQuery}
                 onlineSearchEnabled={onlineSearchEnabled}
+                initialScrollSnapshot={libraryScrollSnapshotsRef.current.get(libraryViewKey)}
+                onSaveScrollSnapshot={(snapshot) => {
+                  libraryScrollSnapshotsRef.current.set(libraryViewKey, snapshot);
+                }}
               />
             </div>
           </div>
