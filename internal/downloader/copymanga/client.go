@@ -112,9 +112,16 @@ func NewClient(apiDomain string, token string, timeoutSeconds int) *Client {
 	}
 
 	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 20,
-		IdleConnTimeout:     90 * time.Second,
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	}
+
+	imgTimeoutSeconds := timeoutSeconds * 2
+	if imgTimeoutSeconds < 60 {
+		imgTimeoutSeconds = 60
 	}
 
 	client := &Client{
@@ -123,20 +130,15 @@ func NewClient(apiDomain string, token string, timeoutSeconds int) *Client {
 			Transport: transport,
 		},
 		imgClient: &http.Client{
-			Timeout:   time.Duration(timeoutSeconds*2) * time.Second,
+			Timeout:   time.Duration(imgTimeoutSeconds) * time.Second,
 			Transport: transport,
 		},
 		apiDomain:           apiDomain,
 		userConfiguredToken: token,
 		token:               token,
 		cdnMode:             "official",
-		cdnNodes: []*CDNNode{
-			{Host: "c1.mangafunc.fun"},
-			{Host: "c2.mangafunc.fun"},
-			{Host: "c3.mangafunc.fun"},
-			{Host: "c4.mangafunc.fun"},
-		},
-		retryBackoffs: []time.Duration{15 * time.Second, 30 * time.Second},
+		cdnNodes:            nil,
+		retryBackoffs:       []time.Duration{15 * time.Second, 30 * time.Second},
 	}
 	return client
 }
@@ -187,13 +189,8 @@ func (c *Client) SetCDNSettings(mode string, customCDNs []string) {
 			return
 		}
 	}
-	// fallback default striped nodes
-	c.cdnNodes = []*CDNNode{
-		{Host: "c1.mangafunc.fun"},
-		{Host: "c2.mangafunc.fun"},
-		{Host: "c3.mangafunc.fun"},
-		{Host: "c4.mangafunc.fun"},
-	}
+	// Without user-configured custom CDN hosts, keep cdnNodes empty so downloads always use the official API URL.
+	c.cdnNodes = nil
 }
 
 func (c *Client) SetAPIDomain(domain string) {
@@ -704,7 +701,7 @@ func (c *Client) GetStripedCDNURL(originalURL string, pageIndex int) string {
 		}
 	}
 	if len(healthyNodes) == 0 {
-		healthyNodes = nodes // fallback to all
+		return originalURL
 	}
 
 	selected := healthyNodes[pageIndex%len(healthyNodes)]
@@ -734,6 +731,12 @@ func (c *Client) RecordCDNResult(usedURL string, success bool) {
 
 // DownloadImageStream downloads an image into writer with buffer pool and server-friendly in-stream retries
 func (c *Client) DownloadImageStream(ctx context.Context, targetURL string, writer io.Writer) error {
+	return c.downloadImageWithResolver(ctx, func(_ int, _ int) string {
+		return targetURL
+	}, writer)
+}
+
+func (c *Client) downloadImageWithResolver(ctx context.Context, resolveURL func(attempt int, maxAttempts int) string, writer io.Writer) error {
 	c.mu.RLock()
 	backoffs := c.retryBackoffs
 	if len(backoffs) == 0 {
@@ -752,6 +755,8 @@ func (c *Client) DownloadImageStream(ctx context.Context, targetURL string, writ
 			case <-time.After(backoff):
 			}
 		}
+
+		targetURL := resolveURL(attempt, maxAttempts)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if err != nil {
@@ -824,8 +829,13 @@ func (c *Client) GetChapterPages(ctx context.Context, mangaID string, chapterID 
 }
 
 func (c *Client) DownloadImage(ctx context.Context, rawURL string, pageIndex int, writer io.Writer) error {
-	stripedURL := c.GetStripedCDNURL(rawURL, pageIndex)
-	return c.DownloadImageStream(ctx, stripedURL, writer)
+	return c.downloadImageWithResolver(ctx, func(attempt int, maxAttempts int) string {
+		// On the final retry attempt, fall back to the original API URL in case custom CDN nodes are unreachable.
+		if attempt > 0 && attempt == maxAttempts-1 {
+			return rawURL
+		}
+		return c.GetStripedCDNURL(rawURL, pageIndex+attempt)
+	}, writer)
 }
 
 func (c *Client) loginWithAccount(ctx context.Context, username, password string) (string, error) {

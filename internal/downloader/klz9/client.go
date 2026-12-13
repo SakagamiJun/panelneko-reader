@@ -492,7 +492,14 @@ func (c *Client) GetMangaChapters(ctx context.Context, slug string) ([]contracts
 }
 
 var directImageClient = &http.Client{
-	Timeout: 30 * time.Second,
+	Timeout: 60 * time.Second,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   20,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+	},
 }
 
 var directImageBackoffs = []time.Duration{15 * time.Second, 30 * time.Second}

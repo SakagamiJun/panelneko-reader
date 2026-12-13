@@ -22,8 +22,14 @@ func TestCopyMangaCDNStripingAndCooling(t *testing.T) {
 		t.Errorf("expected official route to retain original url, got %s", sOfficial)
 	}
 
-	// Enable striped CDN mode
+	// Striped mode without custom CDNs falls back to original URL (no hardcoded stale CDN hosts)
 	client.SetCDNSettings("striped", nil)
+	if sEmpty := client.GetStripedCDNURL(origURL, 0); sEmpty != origURL {
+		t.Errorf("expected striped mode with no custom CDNs to retain original url, got %s", sEmpty)
+	}
+
+	// Enable striped CDN mode with custom hosts
+	client.SetCDNSettings("striped", []string{"cdn1.example.net", "cdn2.example.net"})
 	s1 := client.GetStripedCDNURL(origURL, 0)
 	s2 := client.GetStripedCDNURL(origURL, 1)
 	if s1 == s2 {
@@ -33,10 +39,17 @@ func TestCopyMangaCDNStripingAndCooling(t *testing.T) {
 	// Test Failure Record & Cooling
 	client.RecordCDNResult(s1, false)
 	client.RecordCDNResult(s1, false)
-	// After 2 failures, s1 node should cool down
+	// After 2 failures, s1 node should cool down and select s2
 	s3 := client.GetStripedCDNURL(origURL, 0)
 	if s3 == s1 {
 		t.Errorf("expected node to cool down and select another node, got %s", s3)
+	}
+
+	// If all custom nodes fail, fall back to original URL
+	client.RecordCDNResult(s2, false)
+	client.RecordCDNResult(s2, false)
+	if sFallback := client.GetStripedCDNURL(origURL, 0); sFallback != origURL {
+		t.Errorf("expected fallback to original url when all custom nodes are unhealthy, got %s", sFallback)
 	}
 }
 

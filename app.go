@@ -1967,6 +1967,14 @@ func (a *App) CheckMangaUpdates(mangaID string) (int, error) {
 	return a.checkMangaUpdates(a.ensureLifecycle(), mangaID)
 }
 
+func (a *App) cleanupMissingLocalMangaLink(mangaID string, onlineTitle string) {
+	if err := a.store.DeleteMangaOnlineLink(mangaID); err != nil {
+		logger.Get().Warn("Failed to remove update check link for deleted local manga %s (%s): %v", mangaID, onlineTitle, err)
+		return
+	}
+	logger.Get().Info("Local manga %s (%s) not found, removed update check link", mangaID, onlineTitle)
+}
+
 func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error) {
 	if err := a.ensureReady(); err != nil {
 		return 0, err
@@ -1977,8 +1985,47 @@ func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error
 	}
 
 	localManga, found, err := a.store.GetLibraryManga(mangaID)
-	if err != nil || !found {
-		return 0, fmt.Errorf("local manga not found: %s", mangaID)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		a.cleanupMissingLocalMangaLink(mangaID, link.OnlineTitle)
+		return 0, nil
+	}
+	if !localManga.IsAvailable {
+		logger.Get().Info("Skip update check for unavailable local manga %s (%s)", mangaID, link.OnlineTitle)
+		return 0, nil
+	}
+
+	activeSources := a.getActiveSources()
+	var matchedSource *contracts.LibrarySource
+	for i := range activeSources {
+		if activeSources[i].ID == localManga.SourceID {
+			matchedSource = &activeSources[i]
+			break
+		}
+	}
+	if matchedSource == nil && (localManga.SourceID == "" || localManga.SourceID == "default") && len(activeSources) > 0 {
+		matchedSource = &activeSources[0]
+	}
+	if matchedSource == nil {
+		a.cleanupMissingLocalMangaLink(mangaID, link.OnlineTitle)
+		return 0, nil
+	}
+	if !matchedSource.Enabled {
+		logger.Get().Info("Skip update check for manga %s (%s): source %s is disabled", mangaID, link.OnlineTitle, matchedSource.ID)
+		return 0, nil
+	}
+	if _, statErr := os.Stat(matchedSource.Path); statErr != nil {
+		if os.IsNotExist(statErr) {
+			logger.Get().Info("Skip update check for manga %s (%s): source root %s is currently unavailable", mangaID, link.OnlineTitle, matchedSource.Path)
+			return 0, nil
+		}
+	} else {
+		if _, resolveErr := library.ResolveDirectoryPathWithSources(activeSources, mangaID); resolveErr != nil {
+			a.cleanupMissingLocalMangaLink(mangaID, link.OnlineTitle)
+			return 0, nil
+		}
 	}
 
 	onlineChapters, manifestPtr, err := a.getOnlineMangaChaptersWithManifest(

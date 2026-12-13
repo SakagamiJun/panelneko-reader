@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // StreamSaveCBZ saves a list of image byte-producers directly into a .cbz archive atomically.
@@ -68,9 +67,7 @@ func StreamSaveCBZ(
 			return fmt.Errorf("create zip entry %s: %w", entryName, err)
 		}
 
-		pageCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		err = fetchImage(pageCtx, i, entryWriter)
-		cancel()
+		err = fetchImage(ctx, i, entryWriter)
 		if err != nil {
 			return fmt.Errorf("fetch page %d: %w", i+1, err)
 		}

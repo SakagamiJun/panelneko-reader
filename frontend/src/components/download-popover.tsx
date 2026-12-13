@@ -32,6 +32,8 @@ export interface DownloadPopoverProps {
   className?: string;
 }
 
+type TaskStatusFilter = "all" | "active" | "failed" | "paused" | "completed" | "waiting_source";
+
 export function DownloadPopover({
   tasks,
   progress,
@@ -46,6 +48,7 @@ export function DownloadPopover({
   className,
 }: DownloadPopoverProps) {
   const { t } = useTranslation();
+  const [selectedFilter, setSelectedFilter] = useState<TaskStatusFilter>("all");
   const [isLocalChecking, setIsLocalChecking] = useState(false);
   const [updateFeedback, setUpdateFeedback] = useState<{
     type: "success" | "none" | "error";
@@ -54,10 +57,69 @@ export function DownloadPopover({
 
   const isCheckingUpdates = Boolean(checkProgress?.checking || isLocalChecking);
 
-  const activeCount =
-    progress.activeTasks ??
-    tasks.filter((it) => it.status === "downloading" || it.status === "pending").length;
-  const hasFinished = tasks.some((it) => it.status === "completed" || it.status === "failed");
+  const activeTasks = tasks.filter(
+    (it) => it.status === "downloading" || it.status === "pending"
+  );
+  const failedTasks = tasks.filter((it) => it.status === "failed");
+  const pausedTasks = tasks.filter((it) => it.status === "paused");
+  const completedTasks = tasks.filter((it) => it.status === "completed");
+  const waitingSourceTasks = tasks.filter((it) => it.status === "waiting_source");
+
+  const activeCount = progress.activeTasks ?? activeTasks.length;
+  const statusCounts: Record<TaskStatusFilter, number> = {
+    all: tasks.length,
+    active: activeTasks.length,
+    failed: failedTasks.length,
+    paused: pausedTasks.length,
+    completed: completedTasks.length,
+    waiting_source: waitingSourceTasks.length,
+  };
+
+  // Derived active filter: automatically reset to "all" when the filtered bucket becomes empty
+  const activeFilter: TaskStatusFilter =
+    selectedFilter !== "all" && statusCounts[selectedFilter] === 0 ? "all" : selectedFilter;
+
+  const filteredTasks =
+    activeFilter === "all"
+      ? tasks
+      : activeFilter === "active"
+      ? activeTasks
+      : activeFilter === "failed"
+      ? failedTasks
+      : activeFilter === "paused"
+      ? pausedTasks
+      : activeFilter === "completed"
+      ? completedTasks
+      : waitingSourceTasks;
+
+  const hasFinished = completedTasks.length > 0 || failedTasks.length > 0;
+  const showRetryAllFailed =
+    Boolean(onResumeTask) &&
+    failedTasks.length > 0 &&
+    (activeFilter === "failed" || activeFilter !== "paused");
+  const showResumeAllPaused =
+    Boolean(onResumeTask) &&
+    pausedTasks.length > 0 &&
+    (activeFilter === "paused" || activeFilter !== "failed");
+
+  const handleToggleFilter = (filter: TaskStatusFilter) => {
+    if (filter !== "all" && statusCounts[filter] === 0) return;
+    setSelectedFilter((prev) => (prev === filter ? "all" : filter));
+  };
+
+  const handleRetryAllFailed = () => {
+    if (!onResumeTask) return;
+    for (const task of failedTasks) {
+      onResumeTask(task.id);
+    }
+  };
+
+  const handleResumeAllPaused = () => {
+    if (!onResumeTask) return;
+    for (const task of pausedTasks) {
+      onResumeTask(task.id);
+    }
+  };
 
   const handleCheckUpdates = async () => {
     if (isCheckingUpdates || !onCheckAllUpdates) return;
@@ -105,14 +167,14 @@ export function DownloadPopover({
           <span className="text-xs font-bold text-foreground truncate">
             {t("downloader.managerTitle")}
           </span>
-          <Badge
-            tone={activeCount > 0 ? "running" : "neutral"}
-            className="font-mono text-[10px] shrink-0 whitespace-nowrap"
-          >
-            {activeCount > 0
-              ? t("downloader.activeBadge", { count: activeCount })
-              : t("downloader.idleBadge")}
-          </Badge>
+          {tasks.length === 0 && (
+            <Badge
+              tone="neutral"
+              className="font-mono text-[10px] shrink-0 whitespace-nowrap"
+            >
+              {t("downloader.idleBadge")}
+            </Badge>
+          )}
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
@@ -130,6 +192,34 @@ export function DownloadPopover({
               <span>
                 {isCheckingUpdates ? checkingProgressText : t("downloader.checkFollowedUpdates")}
               </span>
+            </Button>
+          )}
+
+          {showRetryAllFailed && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={handleRetryAllFailed}
+              className="h-6 px-1.5 text-[11px] text-danger hover:text-danger hover:bg-danger/10 gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+              title={t("downloader.retryAllFailed")}
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>{t("downloader.retryAllFailed")}</span>
+            </Button>
+          )}
+
+          {showResumeAllPaused && (
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              onClick={handleResumeAllPaused}
+              className="h-6 px-1.5 text-[11px] text-amber-500 hover:text-amber-500 hover:bg-amber-500/10 gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+              title={t("downloader.resumeAllPaused")}
+            >
+              <Play className="h-3 w-3" />
+              <span>{t("downloader.resumeAllPaused")}</span>
             </Button>
           )}
 
@@ -161,6 +251,85 @@ export function DownloadPopover({
           )}
         </div>
       </div>
+
+      {/* Status Summary & Filter Pills */}
+      {tasks.length > 0 && (
+        <div className="flex items-center gap-1 px-3 py-1.5 border-b border-border/30 bg-muted/10 flex-wrap">
+          {(
+            [
+              {
+                key: "all" as const,
+                label: t("downloader.filterAll"),
+                count: statusCounts.all,
+                activeCls: "bg-foreground/10 text-foreground border-foreground/25",
+                idleCls: "text-muted-foreground hover:text-foreground hover:bg-muted/60",
+              },
+              {
+                key: "active" as const,
+                label: t("downloader.filterActive"),
+                count: statusCounts.active,
+                activeCls: "bg-primary/15 text-primary border-primary/40",
+                idleCls: "text-primary/80 hover:bg-primary/10",
+              },
+              {
+                key: "failed" as const,
+                label: t("downloader.filterFailed"),
+                count: statusCounts.failed,
+                activeCls: "bg-danger/15 text-danger border-danger/40",
+                idleCls: "text-danger/80 hover:bg-danger/10",
+              },
+              {
+                key: "paused" as const,
+                label: t("downloader.filterPaused"),
+                count: statusCounts.paused,
+                activeCls: "bg-amber-500/15 text-amber-500 border-amber-500/40",
+                idleCls: "text-amber-500/80 hover:bg-amber-500/10",
+              },
+              {
+                key: "completed" as const,
+                label: t("downloader.filterCompleted"),
+                count: statusCounts.completed,
+                activeCls: "bg-emerald-500/15 text-emerald-500 border-emerald-500/40",
+                idleCls: "text-emerald-500/80 hover:bg-emerald-500/10",
+              },
+              ...(statusCounts.waiting_source > 0
+                ? [
+                    {
+                      key: "waiting_source" as const,
+                      label: t("downloader.filterWaitingSource"),
+                      count: statusCounts.waiting_source,
+                      activeCls: "bg-sky-500/15 text-sky-500 border-sky-500/40",
+                      idleCls: "text-sky-500/80 hover:bg-sky-500/10",
+                    },
+                  ]
+                : []),
+            ] as const
+          ).map((item) => {
+            const isSelected = activeFilter === item.key;
+            const isEmpty = item.key !== "all" && item.count === 0;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                disabled={isEmpty}
+                aria-pressed={isSelected}
+                onClick={() => handleToggleFilter(item.key)}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition-colors whitespace-nowrap",
+                  isSelected
+                    ? item.activeCls
+                    : isEmpty
+                    ? "border-transparent text-muted-foreground/45 cursor-default"
+                    : cn("border-border/40 bg-background/40 cursor-pointer", item.idleCls)
+                )}
+              >
+                <span>{item.label}</span>
+                <span className="font-mono tabular-nums">{item.count}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Inline Feedback Banner */}
       {updateFeedback && (
@@ -217,7 +386,7 @@ export function DownloadPopover({
       {/* Tasks List */}
       {tasks.length > 0 ? (
         <div className="max-h-[440px] overflow-y-auto p-2.5 space-y-2 divide-y divide-border/20">
-          {tasks.map((task) => {
+          {filteredTasks.map((task) => {
             const pct =
               task.totalPages > 0
                 ? Math.round((task.downloadedPages / task.totalPages) * 100)

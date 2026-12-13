@@ -379,8 +379,17 @@ func (s *SQLiteStore) SaveLibraryMangaForSource(sourceID string, mangas []contra
 		}
 		defer delStmt.Close()
 
+		delLinkStmt, err := tx.Prepare(`DELETE FROM manga_online_links WHERE manga_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer delLinkStmt.Close()
+
 		for _, id := range toDelete {
 			if _, err := delStmt.Exec(id); err != nil {
+				return err
+			}
+			if _, err := delLinkStmt.Exec(id); err != nil {
 				return err
 			}
 		}
@@ -399,8 +408,19 @@ func (s *SQLiteStore) SetSourceAvailability(sourceID string, isAvailable bool) e
 }
 
 func (s *SQLiteStore) DeleteSourceLibraryManga(sourceID string) error {
-	_, err := s.db.Exec(`DELETE FROM library_manga WHERE source_id = ?`, sourceID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(`DELETE FROM manga_online_links WHERE manga_id IN (SELECT id FROM library_manga WHERE source_id = ?)`, sourceID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM library_manga WHERE source_id = ?`, sourceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type LibraryMangaRecord struct {
