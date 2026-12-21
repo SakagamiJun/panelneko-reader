@@ -3,7 +3,7 @@ module github.com/sakagamijun/panelneko-reader
 go 1.26.0
 
 require (
-	github.com/mattn/go-sqlite3 v1.14.53
+	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/nwaples/rardecode/v2 v2.4.6
 	github.com/wailsapp/wails/v3 v3.1.0
 	golang.org/x/image v0.49.0
