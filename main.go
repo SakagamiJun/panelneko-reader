@@ -20,7 +20,6 @@ func init() {
 	application.RegisterEvent[contracts.AppSettings](contracts.EventSettingsUpdated)
 	application.RegisterEvent[application.Void](contracts.EventLibraryUpdated)
 	application.RegisterEvent[contracts.ThemeResolvedPayload](contracts.EventThemeResolved)
-	application.RegisterEvent[contracts.LocaleResolvedPayload](contracts.EventLocaleResolved)
 	application.RegisterEvent[[]string](contracts.EventFilesDropped)
 	application.RegisterEvent[contracts.DownloadProgress](contracts.EventDownloadProgress)
 	application.RegisterEvent[application.Void](contracts.EventDownloadTasksUpdated)
@@ -68,13 +67,15 @@ func main() {
 		AssetMatcher: matchPanelNekoAsset,
 	})
 	if err == nil {
-		_ = app.Updater.Init(updater.Config{
+		if initErr := app.Updater.Init(updater.Config{
 			CurrentVersion: appService.GetAppVersion().Version,
 			Providers:      []updater.Provider{ghProvider},
-		})
+		}); initErr != nil {
+			log.Printf("updater init skipped: %v", initErr)
+		}
 	}
 
-	initApplicationMenu(app)
+	app.Menu.SetApplicationMenu(application.DefaultApplicationMenu())
 
 	initBg := application.NewRGB(243, 247, 252)
 	if app.Env != nil && app.Env.IsDarkMode() {

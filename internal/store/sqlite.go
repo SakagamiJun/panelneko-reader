@@ -14,18 +14,26 @@ import (
 	"github.com/sakagamijun/panelneko-reader/internal/contracts"
 )
 
+const currentSchemaVersion = 1
+
 type SQLiteStore struct {
 	db      *sql.DB
 	dataDir string
 }
 
 func Open(dataDir string) (*SQLiteStore, error) {
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
 
 	dbPath := filepath.Join(dataDir, "app.db")
-	db, err := sql.Open("sqlite3", dbPath)
+	escapedPath := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(filepath.ToSlash(dbPath))
+	if !strings.HasPrefix(escapedPath, "/") {
+		escapedPath = "/" + escapedPath
+	}
+	dsn := "file:" + escapedPath +
+		"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_cache_size=-16000&_mmap_size=268435456&_temp_store=MEMORY"
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -85,6 +93,7 @@ func (s *SQLiteStore) init() error {
 		);`,
 		`CREATE TABLE IF NOT EXISTS library_manga (
 			id TEXT PRIMARY KEY,
+			source_id TEXT NOT NULL DEFAULT 'default',
 			title TEXT NOT NULL,
 			source_url TEXT NOT NULL,
 			relative_path TEXT NOT NULL,
@@ -95,7 +104,8 @@ func (s *SQLiteStore) init() error {
 			chapter_count INTEGER NOT NULL,
 			page_count INTEGER NOT NULL,
 			last_updated TEXT NOT NULL,
-			mod_time INTEGER NOT NULL
+			mod_time INTEGER NOT NULL,
+			is_available INTEGER NOT NULL DEFAULT 1
 		);`,
 		`CREATE TABLE IF NOT EXISTS pinned_items (
 			id TEXT PRIMARY KEY,
@@ -119,6 +129,7 @@ func (s *SQLiteStore) init() error {
 			chapter_number REAL NOT NULL DEFAULT 0,
 			chapter_group TEXT NOT NULL DEFAULT '',
 			target_source_id TEXT NOT NULL DEFAULT '',
+			force_overwrite INTEGER NOT NULL DEFAULT 0,
 			status TEXT NOT NULL,
 			total_pages INTEGER NOT NULL DEFAULT 0,
 			downloaded_pages INTEGER NOT NULL DEFAULT 0,
@@ -145,7 +156,8 @@ func (s *SQLiteStore) init() error {
 			password TEXT NOT NULL,
 			token TEXT NOT NULL,
 			limited_at INTEGER NOT NULL DEFAULT 0,
-			last_checked_at INTEGER NOT NULL DEFAULT 0
+			last_checked_at INTEGER NOT NULL DEFAULT 0,
+			platform TEXT NOT NULL DEFAULT 'copymanga'
 		);`,
 	}
 
@@ -155,40 +167,53 @@ func (s *SQLiteStore) init() error {
 		}
 	}
 
-	columns := []struct {
-		table  string
-		column string
-		colDef string
-	}{
-		{"library_manga", "parent_path", "TEXT NOT NULL DEFAULT ''"},
-		{"library_manga", "is_collection", "INTEGER NOT NULL DEFAULT 0"},
-		{"library_manga", "manga_count", "INTEGER NOT NULL DEFAULT 0"},
-		{"library_manga", "source_id", "TEXT NOT NULL DEFAULT 'default'"},
-		{"library_manga", "is_available", "INTEGER NOT NULL DEFAULT 1"},
-		{"download_tasks", "chapter_group", "TEXT NOT NULL DEFAULT ''"},
-		{"download_tasks", "target_source_id", "TEXT NOT NULL DEFAULT ''"},
-		{"download_tasks", "force_overwrite", "INTEGER NOT NULL DEFAULT 0"},
-		{"manga_online_links", "target_group", "TEXT NOT NULL DEFAULT ''"},
-		{"manga_online_links", "baseline_chapter_number", "REAL NOT NULL DEFAULT -1"},
-		{"manga_online_links", "baseline_chapter_title", "TEXT NOT NULL DEFAULT ''"},
-		{"copymanga_accounts", "platform", "TEXT NOT NULL DEFAULT 'copymanga'"},
+	var userVersion int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&userVersion); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
 	}
-	for _, column := range columns {
-		if err := s.addColumnIfNotExists(column.table, column.column, column.colDef); err != nil {
-			return err
+
+	if userVersion < currentSchemaVersion {
+		columns := []struct {
+			table  string
+			column string
+			colDef string
+		}{
+			{"library_manga", "parent_path", "TEXT NOT NULL DEFAULT ''"},
+			{"library_manga", "is_collection", "INTEGER NOT NULL DEFAULT 0"},
+			{"library_manga", "manga_count", "INTEGER NOT NULL DEFAULT 0"},
+			{"library_manga", "source_id", "TEXT NOT NULL DEFAULT 'default'"},
+			{"library_manga", "is_available", "INTEGER NOT NULL DEFAULT 1"},
+			{"download_tasks", "chapter_group", "TEXT NOT NULL DEFAULT ''"},
+			{"download_tasks", "target_source_id", "TEXT NOT NULL DEFAULT ''"},
+			{"download_tasks", "force_overwrite", "INTEGER NOT NULL DEFAULT 0"},
+			{"manga_online_links", "target_group", "TEXT NOT NULL DEFAULT ''"},
+			{"manga_online_links", "baseline_chapter_number", "REAL NOT NULL DEFAULT -1"},
+			{"manga_online_links", "baseline_chapter_title", "TEXT NOT NULL DEFAULT ''"},
+			{"copymanga_accounts", "platform", "TEXT NOT NULL DEFAULT 'copymanga'"},
+		}
+		for _, column := range columns {
+			if err := s.addColumnIfNotExists(column.table, column.column, column.colDef); err != nil {
+				return err
+			}
+		}
+
+		if _, err := s.db.Exec(fmt.Sprintf("PRAGMA user_version = %d", currentSchemaVersion)); err != nil {
+			return fmt.Errorf("set user_version: %w", err)
 		}
 	}
 
-	// Drop old indexes without NOCASE collation so they can be recreated properly
-	var indexSQL string
-	_ = s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_library_manga_title'`).Scan(&indexSQL)
-	if indexSQL != "" && !strings.Contains(strings.ToUpper(indexSQL), "NOCASE") {
-		_, _ = s.db.Exec(`DROP INDEX idx_library_manga_title`)
-	}
-	indexSQL = ""
-	_ = s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_library_manga_relative_path'`).Scan(&indexSQL)
-	if indexSQL != "" && !strings.Contains(strings.ToUpper(indexSQL), "NOCASE") {
-		_, _ = s.db.Exec(`DROP INDEX idx_library_manga_relative_path`)
+	// Ensure title/relative_path indexes use NOCASE collation (idempotent repair for legacy indexes).
+	for _, idxName := range []string{"idx_library_manga_title", "idx_library_manga_relative_path"} {
+		var indexSQL string
+		err := s.db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&indexSQL)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("inspect index %s: %w", idxName, err)
+		}
+		if indexSQL != "" && !strings.Contains(strings.ToUpper(indexSQL), "NOCASE") {
+			if _, err := s.db.Exec("DROP INDEX " + idxName); err != nil {
+				return fmt.Errorf("drop legacy index %s: %w", idxName, err)
+			}
+		}
 	}
 
 	indexes := []string{
@@ -385,11 +410,29 @@ func (s *SQLiteStore) SaveLibraryMangaForSource(sourceID string, mangas []contra
 		}
 		defer delLinkStmt.Close()
 
+		delProgressStmt, err := tx.Prepare(`DELETE FROM reader_progress WHERE manga_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer delProgressStmt.Close()
+
+		delPinStmt, err := tx.Prepare(`DELETE FROM pinned_items WHERE id = ?`)
+		if err != nil {
+			return err
+		}
+		defer delPinStmt.Close()
+
 		for _, id := range toDelete {
 			if _, err := delStmt.Exec(id); err != nil {
 				return err
 			}
 			if _, err := delLinkStmt.Exec(id); err != nil {
+				return err
+			}
+			if _, err := delProgressStmt.Exec(id); err != nil {
+				return err
+			}
+			if _, err := delPinStmt.Exec(id); err != nil {
 				return err
 			}
 		}
@@ -417,6 +460,12 @@ func (s *SQLiteStore) DeleteSourceLibraryManga(sourceID string) error {
 	if _, err := tx.Exec(`DELETE FROM manga_online_links WHERE manga_id IN (SELECT id FROM library_manga WHERE source_id = ?)`, sourceID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM reader_progress WHERE manga_id IN (SELECT id FROM library_manga WHERE source_id = ?)`, sourceID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM pinned_items WHERE id IN (SELECT id FROM library_manga WHERE source_id = ?)`, sourceID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM library_manga WHERE source_id = ?`, sourceID); err != nil {
 		return err
 	}
@@ -428,17 +477,9 @@ type LibraryMangaRecord struct {
 	ModTime int64
 }
 
-func (s *SQLiteStore) ListLibraryManga() ([]LibraryMangaRecord, error) {
-	rows, err := s.db.Query(`
-		SELECT id, source_id, title, source_url, relative_path, parent_path, is_collection, manga_count, cover_image_url, chapter_count, page_count, last_updated, mod_time, is_available
-		FROM library_manga
-		ORDER BY last_updated DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+const libraryMangaRecordColumns = `id, source_id, title, source_url, relative_path, parent_path, is_collection, manga_count, cover_image_url, chapter_count, page_count, last_updated, mod_time, is_available`
 
+func scanLibraryMangaRecords(rows *sql.Rows) ([]LibraryMangaRecord, error) {
 	var records []LibraryMangaRecord
 	for rows.Next() {
 		var r LibraryMangaRecord
@@ -457,34 +498,22 @@ func (s *SQLiteStore) ListLibraryManga() ([]LibraryMangaRecord, error) {
 	return records, rows.Err()
 }
 
-func (s *SQLiteStore) ListLibraryMangaBySource(sourceID string) ([]LibraryMangaRecord, error) {
-	rows, err := s.db.Query(`
-		SELECT id, source_id, title, source_url, relative_path, parent_path, is_collection, manga_count, cover_image_url, chapter_count, page_count, last_updated, mod_time, is_available
-		FROM library_manga
-		WHERE source_id = ?
-		ORDER BY last_updated DESC
-	`, sourceID)
+func (s *SQLiteStore) ListLibraryManga() ([]LibraryMangaRecord, error) {
+	rows, err := s.db.Query(`SELECT ` + libraryMangaRecordColumns + ` FROM library_manga ORDER BY last_updated DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanLibraryMangaRecords(rows)
+}
 
-	var records []LibraryMangaRecord
-	for rows.Next() {
-		var r LibraryMangaRecord
-		var isColl int
-		var isAvail int
-		if err := rows.Scan(
-			&r.ID, &r.SourceID, &r.Title, &r.SourceURL, &r.RelativePath, &r.ParentPath, &isColl, &r.MangaCount, &r.CoverImageURL,
-			&r.ChapterCount, &r.PageCount, &r.LastUpdated, &r.ModTime, &isAvail,
-		); err != nil {
-			return nil, err
-		}
-		r.IsCollection = (isColl == 1)
-		r.IsAvailable = (isAvail == 1)
-		records = append(records, r)
+func (s *SQLiteStore) ListLibraryMangaBySource(sourceID string) ([]LibraryMangaRecord, error) {
+	rows, err := s.db.Query(`SELECT `+libraryMangaRecordColumns+` FROM library_manga WHERE source_id = ? ORDER BY last_updated DESC`, sourceID)
+	if err != nil {
+		return nil, err
 	}
-	return records, rows.Err()
+	defer rows.Close()
+	return scanLibraryMangaRecords(rows)
 }
 
 func (s *SQLiteStore) GetLibraryManga(id string) (contracts.LibraryManga, bool, error) {
@@ -547,26 +576,34 @@ func (s *SQLiteStore) GetPinnedMap() (map[string]string, error) {
 }
 
 func (s *SQLiteStore) TogglePin(id string) (bool, error) {
-	var count int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM pinned_items WHERE id = ?`, id).Scan(&count)
+	tx, err := s.db.Begin()
 	if err != nil {
-		return false, fmt.Errorf("check pin status: %w", err)
+		return false, fmt.Errorf("begin toggle pin tx: %w", err)
 	}
+	defer func() { _ = tx.Rollback() }()
 
-	if count > 0 {
-		_, err := s.db.Exec(`DELETE FROM pinned_items WHERE id = ?`, id)
-		if err != nil {
-			return false, fmt.Errorf("unpin item: %w", err)
+	res, err := tx.Exec(`DELETE FROM pinned_items WHERE id = ?`, id)
+	if err != nil {
+		return false, fmt.Errorf("unpin item: %w", err)
+	}
+	deleted, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("check unpin rows: %w", err)
+	}
+	if deleted > 0 {
+		if err := tx.Commit(); err != nil {
+			return false, fmt.Errorf("commit unpin: %w", err)
 		}
 		return false, nil
 	}
 
 	pinnedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = s.db.Exec(`INSERT INTO pinned_items (id, pinned_at) VALUES (?, ?)`, id, pinnedAt)
-	if err != nil {
+	if _, err := tx.Exec(`INSERT INTO pinned_items (id, pinned_at) VALUES (?, ?)`, id, pinnedAt); err != nil {
 		return false, fmt.Errorf("pin item: %w", err)
 	}
-
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit pin: %w", err)
+	}
 	return true, nil
 }
 
@@ -608,23 +645,6 @@ func (s *SQLiteStore) SaveSiteProfile(profile contracts.SiteProfile) error {
 		return fmt.Errorf("upsert site profile: %w", err)
 	}
 	return nil
-}
-
-func (s *SQLiteStore) GetSiteProfile(bundleHash string) (contracts.SiteProfile, bool, error) {
-	const query = `SELECT profile_json FROM site_profiles WHERE bundle_hash = ?`
-	var raw string
-	if err := s.db.QueryRow(query, bundleHash).Scan(&raw); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return contracts.SiteProfile{}, false, nil
-		}
-		return contracts.SiteProfile{}, false, fmt.Errorf("select site profile: %w", err)
-	}
-
-	var profile contracts.SiteProfile
-	if err := json.Unmarshal([]byte(raw), &profile); err != nil {
-		return contracts.SiteProfile{}, false, fmt.Errorf("decode site profile: %w", err)
-	}
-	return profile, true, nil
 }
 
 func (s *SQLiteStore) GetLatestSiteProfile(site string) (contracts.SiteProfile, bool, error) {
@@ -673,6 +693,32 @@ func (s *SQLiteStore) GetDownloadTask(id string) (contracts.DownloadTask, bool, 
 	return t, true, nil
 }
 
+const downloadTaskColumns = `id, source, manga_id, manga_title, manga_cover_url,
+	chapter_id, chapter_title, chapter_number, chapter_group, target_source_id,
+	status, total_pages, downloaded_pages, speed, error_message,
+	created_at, updated_at, force_overwrite`
+
+func scanDownloadTasks(rows *sql.Rows) ([]contracts.DownloadTask, error) {
+	var tasks []contracts.DownloadTask
+	for rows.Next() {
+		var t contracts.DownloadTask
+		var statusStr string
+		var forceOverwriteVal int
+		if err := rows.Scan(
+			&t.ID, &t.Source, &t.MangaID, &t.MangaTitle, &t.MangaCoverURL,
+			&t.ChapterID, &t.ChapterTitle, &t.ChapterNumber, &t.ChapterGroup, &t.TargetSourceID,
+			&statusStr, &t.TotalPages, &t.DownloadedPages, &t.Speed, &t.ErrorMessage,
+			&t.CreatedAt, &t.UpdatedAt, &forceOverwriteVal,
+		); err != nil {
+			return nil, fmt.Errorf("scan download task: %w", err)
+		}
+		t.Status = contracts.DownloadTaskStatus(statusStr)
+		t.ForceOverwrite = forceOverwriteVal != 0
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
 func (s *SQLiteStore) SaveDownloadTask(task contracts.DownloadTask) error {
 	const query = `
 		INSERT INTO download_tasks (
@@ -682,11 +728,18 @@ func (s *SQLiteStore) SaveDownloadTask(task contracts.DownloadTask) error {
 			created_at, updated_at, force_overwrite
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			manga_title = excluded.manga_title,
+			manga_cover_url = excluded.manga_cover_url,
+			chapter_title = excluded.chapter_title,
+			chapter_number = excluded.chapter_number,
+			chapter_group = excluded.chapter_group,
+			target_source_id = excluded.target_source_id,
 			status = excluded.status,
 			total_pages = excluded.total_pages,
 			downloaded_pages = excluded.downloaded_pages,
 			speed = excluded.speed,
 			error_message = excluded.error_message,
+			created_at = excluded.created_at,
 			updated_at = excluded.updated_at,
 			force_overwrite = excluded.force_overwrite
 	`
@@ -707,75 +760,21 @@ func (s *SQLiteStore) SaveDownloadTask(task contracts.DownloadTask) error {
 }
 
 func (s *SQLiteStore) GetDownloadTasks() ([]contracts.DownloadTask, error) {
-	const query = `
-		SELECT id, source, manga_id, manga_title, manga_cover_url,
-		       chapter_id, chapter_title, chapter_number, chapter_group, target_source_id,
-		       status, total_pages, downloaded_pages, speed, error_message,
-		       created_at, updated_at, force_overwrite
-		FROM download_tasks
-		ORDER BY created_at DESC
-	`
-	rows, err := s.db.Query(query)
+	rows, err := s.db.Query(`SELECT ` + downloadTaskColumns + ` FROM download_tasks ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("query download tasks: %w", err)
 	}
 	defer rows.Close()
-
-	var tasks []contracts.DownloadTask
-	for rows.Next() {
-		var t contracts.DownloadTask
-		var statusStr string
-		var forceOverwriteVal int
-		err := rows.Scan(
-			&t.ID, &t.Source, &t.MangaID, &t.MangaTitle, &t.MangaCoverURL,
-			&t.ChapterID, &t.ChapterTitle, &t.ChapterNumber, &t.ChapterGroup, &t.TargetSourceID,
-			&statusStr, &t.TotalPages, &t.DownloadedPages, &t.Speed, &t.ErrorMessage,
-			&t.CreatedAt, &t.UpdatedAt, &forceOverwriteVal,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("scan download task: %w", err)
-		}
-		t.Status = contracts.DownloadTaskStatus(statusStr)
-		t.ForceOverwrite = forceOverwriteVal != 0
-		tasks = append(tasks, t)
-	}
-	return tasks, rows.Err()
+	return scanDownloadTasks(rows)
 }
 
 func (s *SQLiteStore) GetActiveDownloadTasks() ([]contracts.DownloadTask, error) {
-	const query = `
-		SELECT id, source, manga_id, manga_title, manga_cover_url,
-		       chapter_id, chapter_title, chapter_number, chapter_group, target_source_id,
-		       status, total_pages, downloaded_pages, speed, error_message,
-		       created_at, updated_at, force_overwrite
-		FROM download_tasks
-		WHERE status IN ('downloading', 'pending')
-		ORDER BY created_at DESC
-	`
-	rows, err := s.db.Query(query)
+	rows, err := s.db.Query(`SELECT ` + downloadTaskColumns + ` FROM download_tasks WHERE status IN ('downloading', 'pending') ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("query active download tasks: %w", err)
 	}
 	defer rows.Close()
-
-	var tasks []contracts.DownloadTask
-	for rows.Next() {
-		var t contracts.DownloadTask
-		var statusStr string
-		var forceOverwriteVal int
-		if err := rows.Scan(
-			&t.ID, &t.Source, &t.MangaID, &t.MangaTitle, &t.MangaCoverURL,
-			&t.ChapterID, &t.ChapterTitle, &t.ChapterNumber, &t.ChapterGroup, &t.TargetSourceID,
-			&statusStr, &t.TotalPages, &t.DownloadedPages, &t.Speed, &t.ErrorMessage,
-			&t.CreatedAt, &t.UpdatedAt, &forceOverwriteVal,
-		); err != nil {
-			return nil, fmt.Errorf("scan active download task: %w", err)
-		}
-		t.Status = contracts.DownloadTaskStatus(statusStr)
-		t.ForceOverwrite = forceOverwriteVal != 0
-		tasks = append(tasks, t)
-	}
-	return tasks, rows.Err()
+	return scanDownloadTasks(rows)
 }
 
 func (s *SQLiteStore) CountDownloadTasks() (int, error) {
@@ -861,18 +860,35 @@ func (s *SQLiteStore) SaveMangaOnlineLink(link contracts.MangaOnlineLink) error 
 	return nil
 }
 
+const mangaOnlineLinkColumns = `manga_id, online_source, online_comic_id, online_title,
+	auto_follow, follow_policy, last_checked_at, last_notified_chapter,
+	target_group, baseline_chapter_number, baseline_chapter_title`
+
+func scanMangaOnlineLinks(rows *sql.Rows) ([]contracts.MangaOnlineLink, error) {
+	var links []contracts.MangaOnlineLink
+	for rows.Next() {
+		var link contracts.MangaOnlineLink
+		var autoFollowInt int
+		if err := rows.Scan(
+			&link.MangaID, &link.OnlineSource, &link.OnlineComicID, &link.OnlineTitle,
+			&autoFollowInt, &link.FollowPolicy, &link.LastCheckedAt, &link.LastNotifiedChapter,
+			&link.TargetGroup, &link.BaselineChapterNumber, &link.BaselineChapterTitle,
+		); err != nil {
+			return nil, fmt.Errorf("scan manga online link: %w", err)
+		}
+		link.AutoFollow = autoFollowInt == 1
+		links = append(links, link)
+	}
+	return links, rows.Err()
+}
+
 func (s *SQLiteStore) GetMangaOnlineLinkByOnline(source string, comicID string) (contracts.MangaOnlineLink, bool, error) {
-	const query = `
-		SELECT manga_id, online_source, online_comic_id, online_title,
-		       auto_follow, follow_policy, last_checked_at, last_notified_chapter,
-		       target_group, baseline_chapter_number, baseline_chapter_title
-		FROM manga_online_links
-		WHERE online_source = ? AND online_comic_id = ?
-		LIMIT 1
-	`
 	var link contracts.MangaOnlineLink
 	var autoFollowInt int
-	err := s.db.QueryRow(query, source, comicID).Scan(
+	err := s.db.QueryRow(
+		`SELECT `+mangaOnlineLinkColumns+` FROM manga_online_links WHERE online_source = ? AND online_comic_id = ? LIMIT 1`,
+		source, comicID,
+	).Scan(
 		&link.MangaID, &link.OnlineSource, &link.OnlineComicID, &link.OnlineTitle,
 		&autoFollowInt, &link.FollowPolicy, &link.LastCheckedAt, &link.LastNotifiedChapter,
 		&link.TargetGroup, &link.BaselineChapterNumber, &link.BaselineChapterTitle,
@@ -942,16 +958,9 @@ func (s *SQLiteStore) FindLibraryManga(title string, relativePath string, fallba
 }
 
 func (s *SQLiteStore) GetMangaOnlineLink(mangaID string) (contracts.MangaOnlineLink, bool, error) {
-	const query = `
-		SELECT manga_id, online_source, online_comic_id, online_title,
-		       auto_follow, follow_policy, last_checked_at, last_notified_chapter,
-		       target_group, baseline_chapter_number, baseline_chapter_title
-		FROM manga_online_links
-		WHERE manga_id = ?
-	`
 	var link contracts.MangaOnlineLink
 	var autoFollowInt int
-	err := s.db.QueryRow(query, mangaID).Scan(
+	err := s.db.QueryRow(`SELECT `+mangaOnlineLinkColumns+` FROM manga_online_links WHERE manga_id = ?`, mangaID).Scan(
 		&link.MangaID, &link.OnlineSource, &link.OnlineComicID, &link.OnlineTitle,
 		&autoFollowInt, &link.FollowPolicy, &link.LastCheckedAt, &link.LastNotifiedChapter,
 		&link.TargetGroup, &link.BaselineChapterNumber, &link.BaselineChapterTitle,
@@ -967,66 +976,21 @@ func (s *SQLiteStore) GetMangaOnlineLink(mangaID string) (contracts.MangaOnlineL
 }
 
 func (s *SQLiteStore) GetAutoFollowMangaLinks() ([]contracts.MangaOnlineLink, error) {
-	const query = `
-		SELECT manga_id, online_source, online_comic_id, online_title,
-		       auto_follow, follow_policy, last_checked_at, last_notified_chapter,
-		       target_group, baseline_chapter_number, baseline_chapter_title
-		FROM manga_online_links
-		WHERE auto_follow = 1
-	`
-	rows, err := s.db.Query(query)
+	rows, err := s.db.Query(`SELECT ` + mangaOnlineLinkColumns + ` FROM manga_online_links WHERE auto_follow = 1`)
 	if err != nil {
 		return nil, fmt.Errorf("query auto follow manga links: %w", err)
 	}
 	defer rows.Close()
-
-	var links []contracts.MangaOnlineLink
-	for rows.Next() {
-		var link contracts.MangaOnlineLink
-		var autoFollowInt int
-		err := rows.Scan(
-			&link.MangaID, &link.OnlineSource, &link.OnlineComicID, &link.OnlineTitle,
-			&autoFollowInt, &link.FollowPolicy, &link.LastCheckedAt, &link.LastNotifiedChapter,
-			&link.TargetGroup, &link.BaselineChapterNumber, &link.BaselineChapterTitle,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("scan auto follow manga link: %w", err)
-		}
-		link.AutoFollow = autoFollowInt == 1
-		links = append(links, link)
-	}
-	return links, rows.Err()
+	return scanMangaOnlineLinks(rows)
 }
 
 func (s *SQLiteStore) GetAllMangaOnlineLinks() ([]contracts.MangaOnlineLink, error) {
-	const query = `
-		SELECT manga_id, online_source, online_comic_id, online_title,
-		       auto_follow, follow_policy, last_checked_at, last_notified_chapter,
-		       target_group, baseline_chapter_number, baseline_chapter_title
-		FROM manga_online_links
-	`
-	rows, err := s.db.Query(query)
+	rows, err := s.db.Query(`SELECT ` + mangaOnlineLinkColumns + ` FROM manga_online_links`)
 	if err != nil {
 		return nil, fmt.Errorf("query all manga online links: %w", err)
 	}
 	defer rows.Close()
-
-	var links []contracts.MangaOnlineLink
-	for rows.Next() {
-		var link contracts.MangaOnlineLink
-		var autoFollowInt int
-		err := rows.Scan(
-			&link.MangaID, &link.OnlineSource, &link.OnlineComicID, &link.OnlineTitle,
-			&autoFollowInt, &link.FollowPolicy, &link.LastCheckedAt, &link.LastNotifiedChapter,
-			&link.TargetGroup, &link.BaselineChapterNumber, &link.BaselineChapterTitle,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("scan manga online link: %w", err)
-		}
-		link.AutoFollow = autoFollowInt == 1
-		links = append(links, link)
-	}
-	return links, rows.Err()
+	return scanMangaOnlineLinks(rows)
 }
 
 func (s *SQLiteStore) DeleteMangaOnlineLink(mangaID string) error {

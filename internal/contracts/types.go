@@ -340,15 +340,13 @@ type CopyMangaAccountImportResult struct {
 }
 
 type CopyMangaLoginResult struct {
-	Success   bool   `json:"success"`
-	Username  string `json:"username,omitempty"`
-	Token     string `json:"token,omitempty"`
-	IsDevMode bool   `json:"isDevMode"`
-	Message   string `json:"message,omitempty"`
+	Success  bool   `json:"success"`
+	Username string `json:"username,omitempty"`
+	Token    string `json:"token,omitempty"`
+	Message  string `json:"message,omitempty"`
 }
 
 type DevInfo struct {
-	IsDevMode      bool   `json:"isDevMode"`
 	KeySource      string `json:"keySource"`
 	KeyFingerprint string `json:"keyFingerprint"`
 	MachineID      string `json:"machineId,omitempty"`

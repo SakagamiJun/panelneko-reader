@@ -904,9 +904,9 @@ func TestMangaOnlineLinkingAndDownloaderRPC(t *testing.T) {
 		t.Fatalf("LinkMangaOnline failed: %v", err)
 	}
 
-	fetched, err := app.GetMangaOnlineLink(mangaID)
-	if err != nil {
-		t.Fatalf("GetMangaOnlineLink failed: %v", err)
+	fetched, found, err := app.store.GetMangaOnlineLink(mangaID)
+	if err != nil || !found {
+		t.Fatalf("GetMangaOnlineLink failed: err=%v found=%v", err, found)
 	}
 	if fetched.OnlineComicID != "onepiece" || fetched.OnlineTitle != "海贼王" || !fetched.AutoFollow {
 		t.Fatalf("unexpected fetched link: %+v", fetched)
@@ -930,9 +930,19 @@ func TestMangaOnlineLinkingAndDownloaderRPC(t *testing.T) {
 		t.Fatalf("expected autoFollow to be toggled to false, got true")
 	}
 
-	// Test OpenLogDirectory
+	// Test OpenLogDirectory without launching real OS file manager
+	prevOpener := library.FileOpener
+	var openedDir string
+	library.FileOpener = func(path string) error {
+		openedDir = path
+		return nil
+	}
+	defer func() { library.FileOpener = prevOpener }()
 	if err := app.OpenLogDirectory(); err != nil {
 		t.Fatalf("OpenLogDirectory failed: %v", err)
+	}
+	if openedDir == "" {
+		t.Fatalf("expected OpenLogDirectory to invoke FileOpener")
 	}
 
 	// Test Unlink
@@ -940,11 +950,11 @@ func TestMangaOnlineLinkingAndDownloaderRPC(t *testing.T) {
 		t.Fatalf("UnlinkMangaOnline failed: %v", err)
 	}
 
-	fetchedAfter, err := app.GetMangaOnlineLink(mangaID)
+	fetchedAfter, foundAfter, err := app.store.GetMangaOnlineLink(mangaID)
 	if err != nil {
 		t.Fatalf("GetMangaOnlineLink after unlink failed: %v", err)
 	}
-	if fetchedAfter.OnlineComicID != "" {
+	if foundAfter || fetchedAfter.OnlineComicID != "" {
 		t.Fatalf("expected empty link after unlink, got %+v", fetchedAfter)
 	}
 }
@@ -1047,9 +1057,9 @@ func TestCheckMangaUpdatesGroupAware(t *testing.T) {
 	}
 
 	// Check updates - group "话" has local chapter 1. It should queue chapter 2 ("第2话") only, NOT volume 1 ("第1卷")!
-	queued, err := app.CheckMangaUpdates(targetMangaID)
+	queued, err := app.checkMangaUpdates(context.Background(), targetMangaID)
 	if err != nil {
-		t.Fatalf("CheckMangaUpdates failed: %v", err)
+		t.Fatalf("checkMangaUpdates failed: %v", err)
 	}
 	if queued != 1 {
 		t.Fatalf("expected 1 queued chapter for group '话', got %d", queued)
@@ -1117,25 +1127,12 @@ func TestCheckMangaUpdatesGroupAware(t *testing.T) {
 func TestLoginCopyMangaDeveloperModeAndAccounts(t *testing.T) {
 	app := &App{}
 
-	// Initially dev mode is false
-	if app.GetIsDevMode() {
-		t.Fatal("expected dev mode to be false initially")
-	}
-
-	// Developer mode can be set directly via SetDevMode
-	if err := app.SetDevMode(true); err != nil {
-		t.Fatalf("SetDevMode(true) failed: %v", err)
-	}
-	if !app.GetIsDevMode() {
-		t.Fatal("expected GetIsDevMode to return true")
-	}
-
 	// Verify DevInfo
 	info, err := app.GetDevInfo()
 	if err != nil {
 		t.Fatalf("GetDevInfo failed: %v", err)
 	}
-	if !info.IsDevMode || info.KeySource == "" || info.KeyFingerprint == "" {
+	if info.KeySource == "" || info.KeyFingerprint == "" {
 		t.Errorf("unexpected DevInfo: %+v", info)
 	}
 
@@ -1534,7 +1531,7 @@ func TestPreviewAndCheckUseChapterIDAndEffectiveNumber(t *testing.T) {
 		t.Fatalf("expected only 第3话 to be pending, got count=%d pending=%v", preview.LatestOnlyCount, preview.PendingChapters)
 	}
 
-	queued, err := app.CheckMangaUpdates(targetMangaID)
+	queued, err := app.checkMangaUpdates(context.Background(), targetMangaID)
 	if err != nil {
 		t.Fatalf("check manga updates: %v", err)
 	}

@@ -161,6 +161,30 @@ func (s *Service) Update(input contracts.AppSettings) (contracts.AppSettings, er
 	return cloneSettings(normalized), nil
 }
 
+// UpdateFunc atomically clones the current settings, applies fn, normalizes, and persists.
+// Use this for read-modify-write mutations so concurrent updates cannot clobber each other.
+func (s *Service) UpdateFunc(fn func(*contracts.AppSettings) error) (contracts.AppSettings, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	draft := cloneSettings(s.cache)
+	if err := fn(&draft); err != nil {
+		return contracts.AppSettings{}, err
+	}
+
+	normalized, err := s.Normalize(draft)
+	if err != nil {
+		return contracts.AppSettings{}, err
+	}
+
+	if err := s.store.SaveSettings(normalized); err != nil {
+		return contracts.AppSettings{}, err
+	}
+
+	s.cache = normalized
+	return cloneSettings(normalized), nil
+}
+
 // UpdateSourceStatuses applies scan results without rewriting unrelated settings.
 // It only updates status fields, so a concurrent settings change or a source
 // added while a scan was running is preserved.
@@ -189,9 +213,9 @@ func (s *Service) UpdateSourceStatuses(updates []contracts.LibrarySource) (contr
 			(update.Status == contracts.SourceStatusOnline && source.MangaCount != update.MangaCount)
 		if changeDetected {
 			changed = true
-			if update.Status == contracts.SourceStatusOnline {
-				source.LastScanned = update.LastScanned
-			}
+		}
+		if update.Status == contracts.SourceStatusOnline && update.LastScanned != "" {
+			source.LastScanned = update.LastScanned
 		}
 		source.Status = update.Status
 		source.ErrorMessage = update.ErrorMessage
@@ -242,13 +266,14 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 
 		for i, src := range input.LibrarySources {
 			pathVal := strings.TrimSpace(src.Path)
-			if pathVal != "" {
-				cleanP := filepath.Clean(pathVal)
-				if seenPaths[cleanP] {
-					continue
-				}
-				seenPaths[cleanP] = true
+			if pathVal == "" {
+				continue
 			}
+			cleanP := filepath.Clean(pathVal)
+			if seenPaths[cleanP] {
+				continue
+			}
+			seenPaths[cleanP] = true
 
 			id := strings.TrimSpace(src.ID)
 			if id == "" {
@@ -261,9 +286,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 
 			name := strings.TrimSpace(src.Name)
 			if name == "" {
-				if pathVal != "" {
-					name = filepath.Base(pathVal)
-				}
+				name = filepath.Base(cleanP)
 				if name == "" || name == "." || name == "/" {
 					name = fmt.Sprintf("Library %d", i+1)
 				}
@@ -271,10 +294,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 
 			if count, exists := seenNames[name]; exists {
 				seenNames[name] = count + 1
-				parentDir := ""
-				if pathVal != "" {
-					parentDir = filepath.Base(filepath.Dir(filepath.Clean(pathVal)))
-				}
+				parentDir := filepath.Base(filepath.Dir(cleanP))
 				if parentDir != "" && parentDir != "." && parentDir != "/" && parentDir != name {
 					candidate := fmt.Sprintf("%s (%s)", name, parentDir)
 					if _, candidateExists := seenNames[candidate]; !candidateExists {
@@ -306,7 +326,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 				ID:           id,
 				Name:         name,
 				Type:         srcType,
-				Path:         pathVal,
+				Path:         cleanP,
 				Enabled:      src.Enabled,
 				ReadOnly:     src.ReadOnly,
 				Status:       status,
@@ -314,6 +334,9 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 				MangaCount:   src.MangaCount,
 				LastScanned:  src.LastScanned,
 			})
+		}
+		if normalizedSources == nil {
+			normalizedSources = []contracts.LibrarySource{}
 		}
 		settings.LibrarySources = normalizedSources
 
@@ -331,7 +354,13 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 			settings.LibraryRoot = activePath
 		} else if input.LibraryRoot != "" {
 			settings.LibraryRoot = input.LibraryRoot
+		} else {
+			settings.LibraryRoot = ""
 		}
+	} else if input.LibrarySources != nil && input.LibraryRoot == "" {
+		// Explicitly cleared sources (non-nil empty slice).
+		settings.LibrarySources = []contracts.LibrarySource{}
+		settings.LibraryRoot = ""
 	} else if input.LibraryRoot != "" {
 		settings.LibraryRoot = input.LibraryRoot
 		settings.LibrarySources = []contracts.LibrarySource{
@@ -339,7 +368,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 				ID:      "default",
 				Name:    "Default Library",
 				Type:    contracts.SourceTypeLocal,
-				Path:    input.LibraryRoot,
+				Path:    filepath.Clean(input.LibraryRoot),
 				Enabled: true,
 				Status:  contracts.SourceStatusOnline,
 			},
@@ -438,10 +467,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 			settings.EnableThumbnailCache = boolPtr(true)
 		}
 	default:
-		return contracts.AppSettings{}, contracts.ContractError{
-			Code:    contracts.ErrCodeSettingsInvalid,
-			Message: fmt.Sprintf("unsupported thumbnail quality: %s", input.ThumbnailQuality),
-		}
+		return contracts.AppSettings{}, fmt.Errorf("unsupported thumbnail quality: %s", input.ThumbnailQuality)
 	}
 
 	switch input.LocaleMode {
@@ -450,10 +476,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 	case contracts.LocaleModeManual:
 		settings.LocaleMode = contracts.LocaleModeManual
 	default:
-		return contracts.AppSettings{}, contracts.ContractError{
-			Code:    contracts.ErrCodeSettingsInvalid,
-			Message: fmt.Sprintf("unsupported locale mode: %s", input.LocaleMode),
-		}
+		return contracts.AppSettings{}, fmt.Errorf("unsupported locale mode: %s", input.LocaleMode)
 	}
 
 	switch input.Locale {
@@ -462,10 +485,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 	case "zh-CN", "ja":
 		settings.Locale = input.Locale
 	default:
-		return contracts.AppSettings{}, contracts.ContractError{
-			Code:    contracts.ErrCodeSettingsInvalid,
-			Message: fmt.Sprintf("unsupported locale: %s", input.Locale),
-		}
+		return contracts.AppSettings{}, fmt.Errorf("unsupported locale: %s", input.Locale)
 	}
 
 	switch input.ThemeMode {
@@ -474,10 +494,7 @@ func (s *Service) Normalize(input contracts.AppSettings) (contracts.AppSettings,
 	case contracts.ThemeModeLight, contracts.ThemeModeDark:
 		settings.ThemeMode = input.ThemeMode
 	default:
-		return contracts.AppSettings{}, contracts.ContractError{
-			Code:    contracts.ErrCodeSettingsInvalid,
-			Message: fmt.Sprintf("unsupported theme mode: %s", input.ThemeMode),
-		}
+		return contracts.AppSettings{}, fmt.Errorf("unsupported theme mode: %s", input.ThemeMode)
 	}
 
 	dl := input.Downloader

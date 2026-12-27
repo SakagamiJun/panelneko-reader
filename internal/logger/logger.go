@@ -56,6 +56,17 @@ func (l *FileLogger) Init(logDir string, enabled bool) error {
 	return l.openLogFile()
 }
 
+func (l *FileLogger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.logFile != nil {
+		err := l.logFile.Close()
+		l.logFile = nil
+		return err
+	}
+	return nil
+}
+
 func (l *FileLogger) SetEnabled(enabled bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -63,14 +74,17 @@ func (l *FileLogger) SetEnabled(enabled bool) error {
 	l.enabled = enabled
 	if !enabled {
 		if l.logFile != nil {
-			_ = l.logFile.Close()
+			err := l.logFile.Close()
 			l.logFile = nil
+			return err
 		}
 		return nil
 	}
 
 	if l.logFile == nil && l.logDir != "" {
-		_ = os.MkdirAll(l.logDir, 0o755)
+		if err := os.MkdirAll(l.logDir, 0o755); err != nil {
+			return fmt.Errorf("create log dir: %w", err)
+		}
 		return l.openLogFile()
 	}
 	return nil
@@ -110,7 +124,15 @@ func (l *FileLogger) rotate() {
 		newPath := fmt.Sprintf("%s.%d", l.filePath, i+1)
 		_ = os.Rename(oldPath, newPath)
 	}
-	_ = os.Rename(l.filePath, fmt.Sprintf("%s.1", l.filePath))
+	if err := os.Rename(l.filePath, fmt.Sprintf("%s.1", l.filePath)); err != nil {
+		// On Windows a locked log file cannot be renamed; truncate in place to avoid rotating on every write.
+		f, openErr := os.OpenFile(l.filePath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		if openErr == nil {
+			l.logFile = f
+			l.fileSize = 0
+		}
+		return
+	}
 
 	_ = l.openLogFile()
 }

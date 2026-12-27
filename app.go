@@ -60,44 +60,52 @@ func parseConfigInfo(data []byte) (version string, commit string) {
 	return version, commit
 }
 
+var (
+	cachedVersionOnce sync.Once
+	cachedAppVersion  contracts.AppVersionInfo
+)
+
 func (a *App) GetAppVersion() contracts.AppVersionInfo {
-	version := "0.1.0"
-	commit := buildCommit
+	cachedVersionOnce.Do(func() {
+		version := "0.1.0"
+		commit := buildCommit
 
-	data, err := wailsConfig.ReadFile("build/config.yml")
-	if err == nil {
-		cfgVer, cfgCommit := parseConfigInfo(data)
-		if cfgVer != "" {
-			version = cfgVer
+		data, err := wailsConfig.ReadFile("build/config.yml")
+		if err == nil {
+			cfgVer, cfgCommit := parseConfigInfo(data)
+			if cfgVer != "" {
+				version = cfgVer
+			}
+			if commit == "" && cfgCommit != "" {
+				commit = cfgCommit
+			}
 		}
-		if commit == "" && cfgCommit != "" {
-			commit = cfgCommit
-		}
-	}
 
-	if commit == "" {
-		if info, ok := debug.ReadBuildInfo(); ok {
-			for _, setting := range info.Settings {
-				if setting.Key == "vcs.revision" {
-					commit = setting.Value
-					break
+		if commit == "" {
+			if info, ok := debug.ReadBuildInfo(); ok {
+				for _, setting := range info.Settings {
+					if setting.Key == "vcs.revision" {
+						commit = setting.Value
+						break
+					}
 				}
 			}
 		}
-	}
 
-	commit = strings.TrimSpace(commit)
-	if len(commit) > 7 {
-		commit = commit[:7]
-	}
-	if commit == "" {
-		commit = "dev"
-	}
+		commit = strings.TrimSpace(commit)
+		if len(commit) > 7 {
+			commit = commit[:7]
+		}
+		if commit == "" {
+			commit = "dev"
+		}
 
-	return contracts.AppVersionInfo{
-		Version: version,
-		Commit:  commit,
-	}
+		cachedAppVersion = contracts.AppVersionInfo{
+			Version: version,
+			Commit:  commit,
+		}
+	})
+	return cachedAppVersion
 }
 
 func resolveThumbnailQuality(st contracts.AppSettings) contracts.ThumbnailQuality {
@@ -149,14 +157,6 @@ func matchPanelNekoAsset(req updater.CheckRequest, assets []github.ReleaseAsset)
 			continue
 		}
 
-		return i
-	}
-
-	for i, a := range assets {
-		name := strings.ToLower(a.Name)
-		if strings.HasSuffix(name, ".sig") || strings.HasSuffix(name, ".asc") || strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".md") {
-			continue
-		}
 		return i
 	}
 
@@ -221,7 +221,7 @@ func isHomebrewExecutable(execPath string, customPrefix string) bool {
 						if bundleDir != "" && cleanTarget == bundleDir {
 							return true
 						}
-						if strings.HasPrefix(execPath, cleanTarget) {
+						if execPath == cleanTarget || strings.HasPrefix(execPath, cleanTarget+string(filepath.Separator)) {
 							return true
 						}
 					}
@@ -262,7 +262,7 @@ func (a *App) CheckForUpdates() (contracts.UpdateCheckResult, error) {
 		isHomebrew = isHomebrewInstallation()
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(a.ensureLifecycle(), 10*time.Second)
 	defer cancel()
 
 	var rel *updater.Release
@@ -348,8 +348,6 @@ type App struct {
 	updater            *updater.Updater
 	updaterProvider    updater.Provider
 	isHomebrewFn       func() bool
-	isDevMode          bool
-	devModeLock        sync.RWMutex
 	updateCheckMu      sync.Mutex
 	updateCheckStatus  contracts.FollowedUpdateCheckProgress
 }
@@ -388,9 +386,11 @@ func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOpt
 	a.ensureLifecycle()
 	a.bootErr = a.bootstrap()
 	if a.bootErr == nil {
-		a.goBackground(func(ctx context.Context) {
+		a.goBackground(func(bgCtx context.Context) {
 			a.scanOnce.Do(func() {
-				_, _ = a.performSourcesScanContext(ctx)
+				if _, err := a.performSourcesScanContext(bgCtx); err != nil && bgCtx.Err() == nil {
+					logger.Get().Warn("Startup library scan failed: %v", err)
+				}
 			})
 		})
 	}
@@ -398,14 +398,8 @@ func (a *App) ServiceStartup(ctx context.Context, options application.ServiceOpt
 }
 
 func (a *App) ServiceShutdown() error {
-	a.lifecycleMu.Lock()
-	a.shuttingDown = true
-	if a.cancel != nil {
-		a.cancel()
-	}
-	a.lifecycleMu.Unlock()
-	a.bgWG.Wait()
-
+	// 1. Stop download scan loop and close download manager first so active workers and
+	//    the speed monitor stop touching SQLite and callbacks before background wait & store close.
 	a.downloadScanMu.Lock()
 	if a.downloadScanActive {
 		a.downloadScanActive = false
@@ -419,6 +413,20 @@ func (a *App) ServiceShutdown() error {
 	if a.downloads != nil {
 		a.downloads.Close()
 	}
+
+	// 2. Cancel app lifecycle context and wait for all tracked background goroutines.
+	a.lifecycleMu.Lock()
+	a.shuttingDown = true
+	if a.cancel != nil {
+		a.cancel()
+	}
+	a.lifecycleMu.Unlock()
+	a.bgWG.Wait()
+
+	// 3. Release cached archive handles and flush/close log file before closing SQLite.
+	library.CloseArchiveCache()
+	_ = logger.Get().Close()
+
 	if a.store != nil {
 		return a.store.Close()
 	}
@@ -428,34 +436,28 @@ func (a *App) ServiceShutdown() error {
 func (a *App) bootstrap() error {
 	dataDir, err := os.UserConfigDir()
 	if err != nil {
-		return contracts.ContractError{
-			Code:    contracts.ErrCodeBootstrapFailure,
-			Message: fmt.Sprintf("locate user config dir: %v", err),
-		}
+		return fmt.Errorf("bootstrap failed: locate user config dir: %w", err)
 	}
 
 	appDataDir := filepath.Join(dataDir, "panelneko-reader")
 	storeValue, err := store.Open(appDataDir)
 	if err != nil {
-		return contracts.ContractError{
-			Code:    contracts.ErrCodeBootstrapFailure,
-			Message: err.Error(),
-		}
+		return fmt.Errorf("bootstrap failed: %w", err)
 	}
 
 	settingsService, err := settings.NewService(storeValue)
 	if err != nil {
-		return contracts.ContractError{
-			Code:    contracts.ErrCodeBootstrapFailure,
-			Message: err.Error(),
-		}
+		_ = storeValue.Close()
+		return fmt.Errorf("bootstrap failed: %w", err)
 	}
 
 	a.store = storeValue
 	a.settings = settingsService
 
 	st := settingsService.Get()
-	_ = logger.Get().Init(filepath.Join(appDataDir, "logs"), st.EnableFileLogging)
+	if logErr := logger.Get().Init(filepath.Join(appDataDir, "logs"), st.EnableFileLogging); logErr != nil {
+		fmt.Fprintf(os.Stderr, "panelneko: init file logger: %v\n", logErr)
+	}
 	ver := a.GetAppVersion()
 	logger.Get().Info("PanelNeko Reader initialized. Version: %s (%s)", ver.Version, ver.Commit)
 
@@ -466,7 +468,7 @@ func (a *App) bootstrap() error {
 		copyClient.SetUserCredentials(st.Downloader.CopyMangaUsername, st.Downloader.CopyMangaPasswordEncrypted)
 	}
 	klzClient := klz9.NewClient(storeValue, st.Downloader.RawMangaBaseURL, 20)
-	downloadMgr := downloader.NewManager(storeValue, settingsService, copyClient, klzClient)
+	downloadMgr := downloader.NewManagerWithContext(a.ensureLifecycle(), storeValue, settingsService, copyClient, klzClient)
 	downloadMgr.SetEmitter(a.emit)
 	downloadMgr.SetOnActiveTasksChanged(a.onDownloadActiveCountChanged)
 
@@ -478,24 +480,26 @@ func (a *App) bootstrap() error {
 		logger.Get().Warn("Failed to recover interrupted download tasks: %v", err)
 	}
 
-	if previousTasks, err := storeValue.GetDownloadTasks(); err == nil && len(previousTasks) > 0 {
-		a.autoLinkFromTasks(previousTasks)
-	}
-
 	if st.Downloader.AutoCheckComicUpdates {
 		a.goBackground(func(ctx context.Context) {
+			timer := time.NewTimer(2 * time.Second)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(2 * time.Second):
+			case <-timer.C:
 			}
 			logger.Get().Info("Startup auto check for followed comics update initiated")
-			_, _ = a.checkAllFollowedUpdates(ctx)
+			if _, err := a.checkAllFollowedUpdates(ctx); err != nil && ctx.Err() == nil {
+				logger.Get().Warn("Startup auto check for followed comics failed: %v", err)
+			}
 		})
 	}
 
 	cacheDir := filepath.Join(appDataDir, "cache", "thumbnails")
-	_ = os.MkdirAll(cacheDir, 0o755)
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		logger.Get().Warn("Failed to create thumbnail cache dir %s: %v", cacheDir, err)
+	}
 
 	a.emit(contracts.EventSettingsUpdated, settingsService.Get())
 
@@ -515,15 +519,16 @@ func (a *App) UpdateSettings(input contracts.AppSettings) (contracts.AppSettings
 		return contracts.AppSettings{}, err
 	}
 
-	// Credentials are owned by the login/logout flows. Settings saves may carry a
-	// stale copy of these fields from the frontend, so never let them overwrite
-	// the current values.
-	current := a.settings.Get()
-	input.Downloader.CopyMangaUsername = current.Downloader.CopyMangaUsername
-	input.Downloader.CopyMangaPasswordEncrypted = current.Downloader.CopyMangaPasswordEncrypted
-	input.Downloader.CopyMangaToken = current.Downloader.CopyMangaToken
-
-	updated, err := a.settings.Update(input)
+	updated, err := a.settings.UpdateFunc(func(current *contracts.AppSettings) error {
+		// Credentials are owned by the login/logout flows. Settings saves may carry a
+		// stale copy of these fields from the frontend, so never let them overwrite
+		// the current values.
+		input.Downloader.CopyMangaUsername = current.Downloader.CopyMangaUsername
+		input.Downloader.CopyMangaPasswordEncrypted = current.Downloader.CopyMangaPasswordEncrypted
+		input.Downloader.CopyMangaToken = current.Downloader.CopyMangaToken
+		*current = input
+		return nil
+	})
 	if err != nil {
 		return contracts.AppSettings{}, err
 	}
@@ -541,7 +546,9 @@ func (a *App) UpdateSettings(input contracts.AppSettings) (contracts.AppSettings
 		a.downloads.SetMaxConcurrentDownloads(updated.Downloader.MaxConcurrentDownloads)
 	}
 
-	_ = logger.Get().SetEnabled(updated.EnableFileLogging)
+	if err := logger.Get().SetEnabled(updated.EnableFileLogging); err != nil {
+		logger.Get().Warn("Failed to toggle file logging: %v", err)
+	}
 
 	a.emit(contracts.EventSettingsUpdated, updated)
 
@@ -571,8 +578,26 @@ func (a *App) ListLibraryManga() ([]contracts.LibraryManga, error) {
 		return nil, err
 	}
 
+	cached, err := a.getCachedLibraryManga()
+	if err != nil {
+		return nil, err
+	}
+	if len(cached) > 0 {
+		// Return cached items immediately while ensuring an initial background scan is scheduled.
+		a.goBackground(func(ctx context.Context) {
+			a.scanOnce.Do(func() {
+				if _, scanErr := a.performSourcesScanContext(ctx); scanErr != nil && ctx.Err() == nil {
+					logger.Get().Warn("Background initial library scan failed: %v", scanErr)
+				}
+			})
+		})
+		return cached, nil
+	}
+
 	a.scanOnce.Do(func() {
-		_, _ = a.performSourcesScan()
+		if _, scanErr := a.performSourcesScan(); scanErr != nil {
+			logger.Get().Warn("Initial library scan failed: %v", scanErr)
+		}
 	})
 
 	return a.getCachedLibraryManga()
@@ -649,7 +674,10 @@ func (a *App) triggerScanWithTryLock(isFinalSweep bool) {
 	}
 	defer a.scanMu.Unlock()
 
-	_, _ = a.performSourcesScanLocked(a.ensureLifecycle())
+	ctx := a.ensureLifecycle()
+	if _, err := a.performSourcesScanLocked(ctx); err != nil && ctx.Err() == nil {
+		logger.Get().Warn("Periodic download library scan failed: %v", err)
+	}
 }
 
 func (a *App) performSourcesScanLocked(ctx context.Context) ([]contracts.LibraryManga, error) {
@@ -777,6 +805,13 @@ func (a *App) ToggleCollection(mangaID string) (bool, error) {
 	return isCollection, nil
 }
 
+func openPathInFileManager(dirPath string) error {
+	if wailsApp := application.Get(); wailsApp != nil && wailsApp.Env != nil {
+		return wailsApp.Env.OpenFileManager(dirPath, false)
+	}
+	return library.FileOpener(dirPath)
+}
+
 func (a *App) OpenDirectory(mangaID string) error {
 	if err := a.ensureReady(); err != nil {
 		return err
@@ -787,11 +822,7 @@ func (a *App) OpenDirectory(mangaID string) error {
 		return err
 	}
 
-	if wailsApp := application.Get(); wailsApp != nil && wailsApp.Env != nil {
-		return wailsApp.Env.OpenFileManager(dirPath, false)
-	}
-
-	return library.FileOpener(dirPath)
+	return openPathInFileManager(dirPath)
 }
 
 func (a *App) GetReaderManifest(mangaID string) (contracts.ReaderManifest, error) {
@@ -860,41 +891,42 @@ func (a *App) AddLibrarySource(source contracts.LibrarySource) (contracts.AppSet
 	if cleanPath == "" {
 		return contracts.AppSettings{}, fmt.Errorf("source path cannot be empty")
 	}
+	cleanPath = filepath.Clean(cleanPath)
 
-	current := a.settings.Get()
-	for _, s := range current.LibrarySources {
-		if filepath.Clean(s.Path) == filepath.Clean(cleanPath) {
-			return contracts.AppSettings{}, fmt.Errorf("library source with path %q already exists", cleanPath)
+	updated, err := a.settings.UpdateFunc(func(current *contracts.AppSettings) error {
+		for _, s := range current.LibrarySources {
+			if filepath.Clean(s.Path) == cleanPath {
+				return fmt.Errorf("library source with path %q already exists", cleanPath)
+			}
 		}
-	}
 
-	sourceID := strings.TrimSpace(source.ID)
-	if sourceID == "" {
-		sourceID = fmt.Sprintf("src-%d", time.Now().UnixNano())
-	}
+		sourceID := strings.TrimSpace(source.ID)
+		if sourceID == "" {
+			sourceID = fmt.Sprintf("src-%d", time.Now().UnixNano())
+		}
 
-	name := strings.TrimSpace(source.Name)
-	if name == "" {
-		name = filepath.Base(cleanPath)
-	}
+		name := strings.TrimSpace(source.Name)
+		if name == "" {
+			name = filepath.Base(cleanPath)
+		}
 
-	srcType := source.Type
-	if srcType == "" {
-		srcType = contracts.SourceTypeLocal
-	}
+		srcType := source.Type
+		if srcType == "" {
+			srcType = contracts.SourceTypeLocal
+		}
 
-	newSource := contracts.LibrarySource{
-		ID:       sourceID,
-		Name:     name,
-		Type:     srcType,
-		Path:     cleanPath,
-		Enabled:  true,
-		ReadOnly: source.ReadOnly,
-		Status:   contracts.SourceStatusOnline,
-	}
-
-	current.LibrarySources = append(current.LibrarySources, newSource)
-	updated, err := a.settings.Update(current)
+		newSource := contracts.LibrarySource{
+			ID:       sourceID,
+			Name:     name,
+			Type:     srcType,
+			Path:     cleanPath,
+			Enabled:  true,
+			ReadOnly: source.ReadOnly,
+			Status:   contracts.SourceStatusOnline,
+		}
+		current.LibrarySources = append(current.LibrarySources, newSource)
+		return nil
+	})
 	if err != nil {
 		return contracts.AppSettings{}, err
 	}
@@ -917,63 +949,77 @@ func (a *App) AddDroppedSources(paths []string) (contracts.DroppedSourcesResult,
 		return result, nil
 	}
 
-	current := a.settings.Get()
-	existingPathMap := make(map[string]bool)
-	for _, s := range current.LibrarySources {
-		existingPathMap[filepath.Clean(s.Path)] = true
-	}
-
-	var addedSources []contracts.LibrarySource
+	// Probe filesystem outside the settings lock so slow mounts do not block settings access.
+	var validPaths []string
+	seenInput := make(map[string]bool, len(paths))
 	for _, p := range paths {
 		cleanPath := filepath.Clean(strings.TrimSpace(p))
 		if cleanPath == "" || cleanPath == "." {
 			continue
 		}
-
 		info, err := os.Stat(cleanPath)
 		if err != nil {
 			continue
 		}
-
 		if !info.IsDir() && !library.IsSupportedArchivePath(cleanPath) {
 			result.IgnoredFiles++
 			continue
 		}
-
-		if existingPathMap[cleanPath] {
+		if seenInput[cleanPath] {
 			result.ExistingCount++
 			continue
 		}
-
-		existingPathMap[cleanPath] = true
-		sourceID := fmt.Sprintf("src-%d-%d", time.Now().UnixNano(), len(addedSources)+1)
-		name := filepath.Base(cleanPath)
-		if name == "" || name == "." || name == "/" {
-			name = cleanPath
-		}
-
-		newSource := contracts.LibrarySource{
-			ID:      sourceID,
-			Name:    name,
-			Type:    contracts.SourceTypeLocal,
-			Path:    cleanPath,
-			Enabled: true,
-			Status:  contracts.SourceStatusOnline,
-		}
-		addedSources = append(addedSources, newSource)
-		result.AddedPaths = append(result.AddedPaths, cleanPath)
-		result.AddedCount++
+		seenInput[cleanPath] = true
+		validPaths = append(validPaths, cleanPath)
 	}
 
-	if len(addedSources) > 0 {
-		current.LibrarySources = append(current.LibrarySources, addedSources...)
-		updated, err := a.settings.Update(current)
-		if err != nil {
-			return result, err
+	if len(validPaths) == 0 {
+		return result, nil
+	}
+
+	var addedCount int
+	updated, err := a.settings.UpdateFunc(func(current *contracts.AppSettings) error {
+		existingPathMap := make(map[string]bool, len(current.LibrarySources))
+		for _, s := range current.LibrarySources {
+			existingPathMap[filepath.Clean(s.Path)] = true
 		}
+
+		for _, cleanPath := range validPaths {
+			if existingPathMap[cleanPath] {
+				result.ExistingCount++
+				continue
+			}
+			existingPathMap[cleanPath] = true
+			addedCount++
+			sourceID := fmt.Sprintf("src-%d-%d", time.Now().UnixNano(), addedCount)
+			name := filepath.Base(cleanPath)
+			if name == "" || name == "." || name == "/" {
+				name = cleanPath
+			}
+
+			current.LibrarySources = append(current.LibrarySources, contracts.LibrarySource{
+				ID:      sourceID,
+				Name:    name,
+				Type:    contracts.SourceTypeLocal,
+				Path:    cleanPath,
+				Enabled: true,
+				Status:  contracts.SourceStatusOnline,
+			})
+			result.AddedPaths = append(result.AddedPaths, cleanPath)
+			result.AddedCount++
+		}
+		return nil
+	})
+	if err != nil {
+		return result, err
+	}
+
+	if result.AddedCount > 0 {
 		a.emit(contracts.EventSettingsUpdated, updated)
 		a.goBackground(func(ctx context.Context) {
-			_, _ = a.performSourcesScanContext(ctx)
+			if _, scanErr := a.performSourcesScanContext(ctx); scanErr != nil && ctx.Err() == nil {
+				logger.Get().Warn("Background scan after dropped sources failed: %v", scanErr)
+			}
 		})
 	}
 
@@ -990,29 +1036,31 @@ func (a *App) RemoveLibrarySource(sourceID string) (contracts.AppSettings, error
 		return contracts.AppSettings{}, fmt.Errorf("source id cannot be empty")
 	}
 
-	current := a.settings.Get()
-	found := false
-	var filtered []contracts.LibrarySource
-	for _, s := range current.LibrarySources {
-		if s.ID == sourceID {
-			found = true
-			continue
+	updated, err := a.settings.UpdateFunc(func(current *contracts.AppSettings) error {
+		found := false
+		filtered := make([]contracts.LibrarySource, 0, len(current.LibrarySources))
+		for _, s := range current.LibrarySources {
+			if s.ID == sourceID {
+				found = true
+				continue
+			}
+			filtered = append(filtered, s)
 		}
-		filtered = append(filtered, s)
-	}
-
-	if !found {
-		return contracts.AppSettings{}, fmt.Errorf("source with id %q not found", sourceID)
+		if !found {
+			return fmt.Errorf("source with id %q not found", sourceID)
+		}
+		current.LibrarySources = filtered
+		if len(filtered) == 0 {
+			current.LibraryRoot = ""
+		}
+		return nil
+	})
+	if err != nil {
+		return contracts.AppSettings{}, err
 	}
 
 	if err := a.store.DeleteSourceLibraryManga(sourceID); err != nil {
-		return contracts.AppSettings{}, fmt.Errorf("delete source manga: %w", err)
-	}
-
-	current.LibrarySources = filtered
-	updated, err := a.settings.Update(current)
-	if err != nil {
-		return contracts.AppSettings{}, err
+		logger.Get().Warn("Failed to prune removed source %s manga rows: %v", sourceID, err)
 	}
 
 	a.emit(contracts.EventSettingsUpdated, updated)
@@ -1031,33 +1079,38 @@ func (a *App) UpdateLibrarySource(source contracts.LibrarySource) (contracts.App
 		return contracts.AppSettings{}, fmt.Errorf("source id cannot be empty")
 	}
 
-	current := a.settings.Get()
-	found := false
-	for i, s := range current.LibrarySources {
-		if s.ID == sourceID {
-			found = true
-			if strings.TrimSpace(source.Name) != "" {
-				current.LibrarySources[i].Name = strings.TrimSpace(source.Name)
+	updated, err := a.settings.UpdateFunc(func(current *contracts.AppSettings) error {
+		found := false
+		for i, s := range current.LibrarySources {
+			if s.ID == sourceID {
+				found = true
+				if strings.TrimSpace(source.Name) != "" {
+					current.LibrarySources[i].Name = strings.TrimSpace(source.Name)
+				}
+				current.LibrarySources[i].Enabled = source.Enabled
+				current.LibrarySources[i].ReadOnly = source.ReadOnly
+				if source.Type != "" {
+					current.LibrarySources[i].Type = source.Type
+				}
+				if !source.Enabled {
+					current.LibrarySources[i].Status = contracts.SourceStatusDisabled
+				}
+				break
 			}
-			current.LibrarySources[i].Enabled = source.Enabled
-			current.LibrarySources[i].ReadOnly = source.ReadOnly
-			if source.Type != "" {
-				current.LibrarySources[i].Type = source.Type
-			}
-			if !source.Enabled {
-				_ = a.store.SetSourceAvailability(sourceID, false)
-			}
-			break
 		}
-	}
-
-	if !found {
-		return contracts.AppSettings{}, fmt.Errorf("source with id %q not found", sourceID)
-	}
-
-	updated, err := a.settings.Update(current)
+		if !found {
+			return fmt.Errorf("source with id %q not found", sourceID)
+		}
+		return nil
+	})
 	if err != nil {
 		return contracts.AppSettings{}, err
+	}
+
+	if !source.Enabled {
+		if err := a.store.SetSourceAvailability(sourceID, false); err != nil {
+			logger.Get().Warn("Failed to mark disabled source %s unavailable: %v", sourceID, err)
+		}
 	}
 
 	a.emit(contracts.EventSettingsUpdated, updated)
@@ -1076,40 +1129,40 @@ func (a *App) RelocateLibrarySource(sourceID string, newPath string) (contracts.
 	if sourceID == "" || cleanPath == "" {
 		return contracts.AppSettings{}, fmt.Errorf("source id and new path cannot be empty")
 	}
+	cleanPath = filepath.Clean(cleanPath)
 
-	current := a.settings.Get()
-	for _, s := range current.LibrarySources {
-		if s.ID != sourceID && filepath.Clean(s.Path) == filepath.Clean(cleanPath) {
-			return contracts.AppSettings{}, fmt.Errorf("library source with path %q already exists", cleanPath)
+	_, err := a.settings.UpdateFunc(func(current *contracts.AppSettings) error {
+		for _, s := range current.LibrarySources {
+			if s.ID != sourceID && filepath.Clean(s.Path) == cleanPath {
+				return fmt.Errorf("library source with path %q already exists", cleanPath)
+			}
 		}
-	}
-
-	found := false
-	for i, s := range current.LibrarySources {
-		if s.ID == sourceID {
-			found = true
-			current.LibrarySources[i].Path = cleanPath
-			current.LibrarySources[i].Status = contracts.SourceStatusOnline
-			current.LibrarySources[i].ErrorMessage = ""
-			break
+		found := false
+		for i, s := range current.LibrarySources {
+			if s.ID == sourceID {
+				found = true
+				current.LibrarySources[i].Path = cleanPath
+				current.LibrarySources[i].Status = contracts.SourceStatusOnline
+				current.LibrarySources[i].ErrorMessage = ""
+				break
+			}
 		}
-	}
-
-	if !found {
-		return contracts.AppSettings{}, fmt.Errorf("source with id %q not found", sourceID)
-	}
-
-	updated, err := a.settings.Update(current)
+		if !found {
+			return fmt.Errorf("source with id %q not found", sourceID)
+		}
+		return nil
+	})
 	if err != nil {
 		return contracts.AppSettings{}, err
 	}
 
-	_ = a.RescanSource(sourceID)
+	if rescanErr := a.RescanSource(sourceID); rescanErr != nil {
+		logger.Get().Warn("Rescan after relocating source %s failed: %v", sourceID, rescanErr)
+	}
 
-	a.emit(contracts.EventSettingsUpdated, updated)
-	a.emit(contracts.EventLibraryUpdated, nil)
-
-	return updated, nil
+	fresh := a.settings.Get()
+	a.emit(contracts.EventSettingsUpdated, fresh)
+	return fresh, nil
 }
 
 func (a *App) RescanSource(sourceID string) error {
@@ -1136,6 +1189,23 @@ func (a *App) RescanSource(sourceID string) error {
 		return fmt.Errorf("source with id %q not found", sourceID)
 	}
 
+	if !targetSource.Enabled {
+		if err := a.store.SetSourceAvailability(sourceID, false); err != nil {
+			return err
+		}
+		targetSource.Status = contracts.SourceStatusDisabled
+		targetSource.ErrorMessage = ""
+		updated, changed, err := a.settings.UpdateSourceStatuses([]contracts.LibrarySource{targetSource})
+		if err != nil {
+			return err
+		}
+		if changed {
+			a.emit(contracts.EventSettingsUpdated, updated)
+		}
+		a.emit(contracts.EventLibraryUpdated, nil)
+		return nil
+	}
+
 	records, err := a.store.ListLibraryMangaBySource(sourceID)
 	if err != nil {
 		return err
@@ -1150,10 +1220,15 @@ func (a *App) RescanSource(sourceID string) error {
 
 	items, newModTimes, err := library.ScanSourceContext(a.ensureLifecycle(), targetSource, prevItems, prevModTimes)
 	if err != nil {
-		_ = a.store.SetSourceAvailability(sourceID, false)
+		if availErr := a.store.SetSourceAvailability(sourceID, false); availErr != nil {
+			logger.Get().Warn("Failed to mark offline source %s unavailable: %v", sourceID, availErr)
+		}
 		targetSource.Status = contracts.SourceStatusOffline
 		targetSource.ErrorMessage = err.Error()
 	} else {
+		if a.downloads != nil {
+			a.downloads.ResumeWaitingTasks(sourceID)
+		}
 		targetSource.Status = contracts.SourceStatusOnline
 		targetSource.ErrorMessage = ""
 		targetSource.MangaCount = len(items)
@@ -1254,10 +1329,7 @@ func (a *App) ensureReady() error {
 	}
 
 	if a.store == nil || a.settings == nil {
-		return contracts.ContractError{
-			Code:    contracts.ErrCodeBootstrapFailure,
-			Message: "application services are not initialized",
-		}
+		return fmt.Errorf("application services are not initialized")
 	}
 
 	return nil
@@ -1267,7 +1339,7 @@ func (a *App) SearchOnlineManga(source string, query string, page int, limit int
 	if err := a.ensureReady(); err != nil {
 		return contracts.OnlineSearchResult{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(a.ensureLifecycle(), 20*time.Second)
 	defer cancel()
 
 	if a.downloads == nil {
@@ -1278,6 +1350,139 @@ func (a *App) SearchOnlineManga(source string, query string, page int, limit int
 		return contracts.OnlineSearchResult{}, fmt.Errorf("unknown source: %s", source)
 	}
 	return provider.SearchManga(ctx, query, page, limit)
+}
+
+type localChapterEntry struct {
+	title     string
+	localPath string
+	number    float64
+	group     string
+}
+
+type localChapterIndex struct {
+	allNumbers     map[float64]bool
+	chapterIDs     map[string]bool
+	groupNumbers   map[string]map[float64]bool
+	groupMaxNumber map[string]float64
+	maxNumber      float64
+	maxTitle       string
+	entries        []localChapterEntry
+}
+
+func effectiveOnlineChapterNumber(ch contracts.OnlineMangaChapter) float64 {
+	if ch.Number > 0 {
+		return ch.Number
+	}
+	if parsed := downloader.ExtractChapterNumber(ch.Title, -1); parsed >= 0 {
+		return parsed
+	}
+	return ch.Number
+}
+
+func matchesTargetGroup(chapterGroup string, targetGroup string) bool {
+	targetGroup = strings.TrimSpace(targetGroup)
+	if targetGroup == "" || strings.EqualFold(targetGroup, "all") {
+		return true
+	}
+	grp := strings.TrimSpace(chapterGroup)
+	if strings.EqualFold(targetGroup, "default") || targetGroup == "话" {
+		return strings.EqualFold(grp, "default") || grp == "话" || grp == ""
+	}
+	if strings.EqualFold(targetGroup, "tankobon") || targetGroup == "单行本" || targetGroup == "卷" {
+		return strings.EqualFold(grp, "tankobon") || grp == "单行本" || grp == "卷"
+	}
+	return strings.EqualFold(grp, targetGroup)
+}
+
+func buildLocalChapterIndex(manifest contracts.ReaderManifest, knownGroups map[string]bool) localChapterIndex {
+	idx := localChapterIndex{
+		allNumbers:     make(map[float64]bool, len(manifest.Chapters)),
+		chapterIDs:     make(map[string]bool),
+		groupNumbers:   make(map[string]map[float64]bool),
+		groupMaxNumber: make(map[string]float64),
+		maxNumber:      -1,
+		entries:        make([]localChapterEntry, 0, len(manifest.Chapters)),
+	}
+	for _, ch := range manifest.Chapters {
+		idx.allNumbers[ch.Number] = true
+		if ch.Number > idx.maxNumber {
+			idx.maxNumber = ch.Number
+			idx.maxTitle = ch.Title
+		}
+		if strings.HasPrefix(ch.Notes, "{") {
+			var notes contracts.ComicInfoNotes
+			if err := json.Unmarshal([]byte(ch.Notes), &notes); err == nil && notes.ChapterID != "" {
+				idx.chapterIDs[notes.ChapterID] = true
+			}
+		}
+
+		var matchedGroup string
+		if len(knownGroups) > 0 {
+			if ch.Group != "" {
+				if knownGroups[ch.Group] {
+					matchedGroup = ch.Group
+				} else {
+					for g := range knownGroups {
+						if strings.EqualFold(ch.Group, g) {
+							matchedGroup = g
+							break
+						}
+					}
+				}
+			}
+			if matchedGroup == "" {
+				for g := range knownGroups {
+					if strings.Contains(ch.LocalPath, g) || strings.Contains(ch.Title, g) {
+						matchedGroup = g
+						break
+					}
+				}
+			}
+			if matchedGroup != "" {
+				if idx.groupNumbers[matchedGroup] == nil {
+					idx.groupNumbers[matchedGroup] = make(map[float64]bool)
+				}
+				idx.groupNumbers[matchedGroup][ch.Number] = true
+				if ch.Number > idx.groupMaxNumber[matchedGroup] {
+					idx.groupMaxNumber[matchedGroup] = ch.Number
+				}
+			}
+		}
+
+		idx.entries = append(idx.entries, localChapterEntry{
+			title:     ch.Title,
+			localPath: ch.LocalPath,
+			number:    ch.Number,
+			group:     matchedGroup,
+		})
+	}
+	return idx
+}
+
+func (idx *localChapterIndex) hasOnlineChapter(ch contracts.OnlineMangaChapter, filterByGroup bool) bool {
+	if idx.chapterIDs[ch.ID] {
+		return true
+	}
+	grp := strings.TrimSpace(ch.Group)
+	locNums := idx.allNumbers
+	if filterByGroup {
+		if gn, ok := idx.groupNumbers[grp]; ok {
+			locNums = gn
+		}
+	}
+	effNum := effectiveOnlineChapterNumber(ch)
+	if locNums != nil && ((ch.Number > 0 && locNums[ch.Number]) || (effNum > 0 && locNums[effNum])) {
+		return true
+	}
+	for _, loc := range idx.entries {
+		if filterByGroup && grp != "" && loc.group != "" && !strings.EqualFold(loc.group, grp) {
+			continue
+		}
+		if downloader.MatchChapterTitle(ch.Title, loc.title, loc.localPath) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) GetOnlineMangaChapters(source string, mangaID string, mangaTitle string) ([]contracts.OnlineMangaChapter, error) {
@@ -1336,8 +1541,6 @@ func (a *App) getOnlineMangaChaptersWithManifest(ctx context.Context, source str
 				matchedLocalMangaID = m.ID
 				matchedLocalTitle = m.Title
 			} else if existingMangas, listErr := a.store.ListLibraryManga(); listErr == nil {
-				// Fallback for Unicode case-fold matches that SQLite NOCASE
-				// does not cover (for example non-ASCII title variants).
 				for _, existing := range existingMangas {
 					if (mangaTitle != "" && strings.EqualFold(existing.Title, mangaTitle)) ||
 						(safeManga != "" && strings.EqualFold(existing.RelativePath, safeManga)) ||
@@ -1358,52 +1561,11 @@ func (a *App) getOnlineMangaChaptersWithManifest(ctx context.Context, source str
 			if matchedLocalTitle == "" {
 				matchedLocalTitle = manifest.Title
 			}
-			allLocalNumbers := make(map[float64]bool)
-			localDownloadedChapterIDs := make(map[string]bool)
-			type localChapterInfo struct {
-				title     string
-				localPath string
-				number    float64
-			}
-			var localList []localChapterInfo
-
-			for _, ch := range manifest.Chapters {
-				allLocalNumbers[ch.Number] = true
-				if strings.HasPrefix(ch.Notes, "{") {
-					var notes contracts.ComicInfoNotes
-					if err := json.Unmarshal([]byte(ch.Notes), &notes); err == nil && notes.ChapterID != "" {
-						localDownloadedChapterIDs[notes.ChapterID] = true
-					}
-				}
-				localList = append(localList, localChapterInfo{
-					title:     ch.Title,
-					localPath: ch.LocalPath,
-					number:    ch.Number,
-				})
-			}
-
+			localIdx := buildLocalChapterIndex(manifest, nil)
 			for i := range chapters {
-				ch := &chapters[i]
-				ch.MatchedLocalTitle = matchedLocalTitle
-				if localDownloadedChapterIDs[ch.ID] {
-					ch.IsDownloaded = true
-					continue
-				}
-				effNum := ch.Number
-				if effNum <= 0 {
-					if parsed := downloader.ExtractChapterNumber(ch.Title, -1); parsed >= 0 {
-						effNum = parsed
-					}
-				}
-				if (ch.Number > 0 && allLocalNumbers[ch.Number]) || (effNum > 0 && allLocalNumbers[effNum]) {
-					ch.IsDownloaded = true
-					continue
-				}
-				for _, loc := range localList {
-					if downloader.MatchChapterTitle(ch.Title, loc.title, loc.localPath) {
-						ch.IsDownloaded = true
-						break
-					}
+				chapters[i].MatchedLocalTitle = matchedLocalTitle
+				if localIdx.hasOnlineChapter(chapters[i], false) {
+					chapters[i].IsDownloaded = true
 				}
 			}
 		}
@@ -1416,7 +1578,7 @@ func (a *App) GetOnlineMangaGroups(source string, mangaID string) ([]string, err
 	if err := a.ensureReady(); err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(a.ensureLifecycle(), 15*time.Second)
 	defer cancel()
 
 	if a.downloads == nil {
@@ -1556,29 +1718,6 @@ func (a *App) PreviewMangaLink(input contracts.MangaLinkPreviewInput) (contracts
 	return a.previewMangaLinkInternal(input), nil
 }
 
-func (a *App) PreviewBatchMangaLinks(inputs []contracts.MangaLinkPreviewInput) ([]contracts.MangaLinkPreviewItem, error) {
-	if err := a.ensureReady(); err != nil {
-		return nil, err
-	}
-
-	results := make([]contracts.MangaLinkPreviewItem, len(inputs))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 3)
-
-	for idx, in := range inputs {
-		wg.Add(1)
-		go func(i int, input contracts.MangaLinkPreviewInput) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			results[i] = a.previewMangaLinkInternal(input)
-		}(idx, in)
-	}
-
-	wg.Wait()
-	return results, nil
-}
-
 func (a *App) previewMangaLinkInternal(input contracts.MangaLinkPreviewInput) contracts.MangaLinkPreviewItem {
 	item := contracts.MangaLinkPreviewItem{
 		MangaID:            input.MangaID,
@@ -1606,53 +1745,21 @@ func (a *App) previewMangaLinkInternal(input contracts.MangaLinkPreviewInput) co
 		item.ErrorMessage = "scan local chapters: no local chapters found"
 		return item
 	}
-	manifest := *manifestPtr
 
-	allLocalNumbers := make(map[float64]bool)
-	var localMaxNum float64 = -1
-	var localMaxTitle string
-	type localInfo struct {
-		title     string
-		localPath string
-		number    float64
+	localIdx := buildLocalChapterIndex(*manifestPtr, nil)
+	localMaxNum := localIdx.maxNumber
+	if existingLink, hasLink, linkErr := a.store.GetMangaOnlineLink(input.MangaID); linkErr == nil && hasLink && existingLink.BaselineChapterNumber > localMaxNum {
+		localMaxNum = existingLink.BaselineChapterNumber
 	}
-	var localList []localInfo
-
-	for _, ch := range manifest.Chapters {
-		allLocalNumbers[ch.Number] = true
-		if ch.Number > localMaxNum {
-			localMaxNum = ch.Number
-			localMaxTitle = ch.Title
-		}
-		localList = append(localList, localInfo{
-			title:     ch.Title,
-			localPath: ch.LocalPath,
-			number:    ch.Number,
-		})
-	}
-	item.LocalLatestTitle = localMaxTitle
-	item.LocalLatestNumber = localMaxNum
+	item.LocalLatestTitle = localIdx.maxTitle
+	item.LocalLatestNumber = localIdx.maxNumber
 
 	var targetOnlineChapters []contracts.OnlineMangaChapter
 	for _, ch := range onlineChapters {
-		grp := strings.TrimSpace(ch.Group)
-		targetGroup := strings.TrimSpace(input.TargetGroup)
-		if targetGroup != "" && !strings.EqualFold(targetGroup, "all") {
-			matched := false
-			if strings.EqualFold(targetGroup, "default") || targetGroup == "话" {
-				matched = strings.EqualFold(grp, "default") || grp == "话" || grp == ""
-			} else if strings.EqualFold(targetGroup, "tankobon") || targetGroup == "单行本" || targetGroup == "卷" {
-				matched = strings.EqualFold(grp, "tankobon") || grp == "单行本" || grp == "卷"
-			} else {
-				matched = strings.EqualFold(grp, targetGroup)
-			}
-			if !matched {
-				continue
-			}
+		if matchesTargetGroup(ch.Group, input.TargetGroup) {
+			targetOnlineChapters = append(targetOnlineChapters, ch)
 		}
-		targetOnlineChapters = append(targetOnlineChapters, ch)
 	}
-
 	if len(targetOnlineChapters) == 0 {
 		targetOnlineChapters = onlineChapters
 	}
@@ -1664,32 +1771,13 @@ func (a *App) previewMangaLinkInternal(input contracts.MangaLinkPreviewInput) co
 	var missingGapChapters []string
 
 	for _, ch := range targetOnlineChapters {
-		effNum := ch.Number
-		if effNum <= 0 {
-			if parsed := downloader.ExtractChapterNumber(ch.Title, -1); parsed >= 0 {
-				effNum = parsed
-			}
-		}
+		effNum := effectiveOnlineChapterNumber(ch)
 		if effNum > onlineMaxNum {
 			onlineMaxNum = effNum
 			onlineMaxTitle = ch.Title
 		}
 
-		alreadyPresent := ch.IsDownloaded
-		if !alreadyPresent {
-			if (ch.Number > 0 && allLocalNumbers[ch.Number]) || (effNum > 0 && allLocalNumbers[effNum]) {
-				alreadyPresent = true
-			} else {
-				for _, loc := range localList {
-					if downloader.MatchChapterTitle(ch.Title, loc.title, loc.localPath) {
-						alreadyPresent = true
-						break
-					}
-				}
-			}
-		}
-
-		if !alreadyPresent {
+		if !ch.IsDownloaded && !localIdx.hasOnlineChapter(ch, false) {
 			missingChapters = append(missingChapters, ch.Title)
 			if localMaxNum >= 0 && effNum <= localMaxNum {
 				missingGapChapters = append(missingGapChapters, ch.Title)
@@ -1715,41 +1803,20 @@ func (a *App) previewMangaLinkInternal(input contracts.MangaLinkPreviewInput) co
 	}
 	item.RecommendedPolicy = policy
 
+	pending := missingNewChapters
 	if policy == "fill_gaps" {
-		item.PendingChapters = missingChapters
-		if len(missingChapters) > 0 {
-			item.DiffType = "online_ahead"
-			item.DiffCount = len(missingChapters)
-		} else {
-			if localMaxNum > onlineMaxNum && onlineMaxNum >= 0 {
-				item.DiffType = "local_ahead"
-				item.DiffCount = int(localMaxNum - onlineMaxNum)
-				if item.DiffCount <= 0 {
-					item.DiffCount = 1
-				}
-			} else {
-				item.DiffType = "in_sync"
-				item.DiffCount = 0
-			}
-		}
+		pending = missingChapters
+	}
+	item.PendingChapters = pending
+	if len(pending) > 0 {
+		item.DiffType = "online_ahead"
+		item.DiffCount = len(pending)
+	} else if localIdx.maxNumber > onlineMaxNum && onlineMaxNum >= 0 {
+		item.DiffType = "local_ahead"
+		item.DiffCount = max(int(localIdx.maxNumber-onlineMaxNum), 1)
 	} else {
-		// "latest_only" default: only count new chapters ahead of local max
-		item.PendingChapters = missingNewChapters
-		if len(missingNewChapters) > 0 {
-			item.DiffType = "online_ahead"
-			item.DiffCount = len(missingNewChapters)
-		} else {
-			if localMaxNum > onlineMaxNum && onlineMaxNum >= 0 {
-				item.DiffType = "local_ahead"
-				item.DiffCount = int(localMaxNum - onlineMaxNum)
-				if item.DiffCount <= 0 {
-					item.DiffCount = 1
-				}
-			} else {
-				item.DiffType = "in_sync"
-				item.DiffCount = 0
-			}
-		}
+		item.DiffType = "in_sync"
+		item.DiffCount = 0
 	}
 
 	return item
@@ -1766,14 +1833,6 @@ func (a *App) LinkMangaOnline(input contracts.MangaOnlineLink) error {
 		input.FollowPolicy = "latest_only"
 	}
 	return a.store.SaveMangaOnlineLink(input)
-}
-
-func (a *App) GetMangaOnlineLink(mangaID string) (contracts.MangaOnlineLink, error) {
-	if err := a.ensureReady(); err != nil {
-		return contracts.MangaOnlineLink{}, err
-	}
-	link, _, err := a.store.GetMangaOnlineLink(mangaID)
-	return link, err
 }
 
 func (a *App) UnlinkMangaOnline(mangaID string) error {
@@ -1846,8 +1905,12 @@ func (a *App) autoLinkDownloadTasks(inputs []contracts.CreateDownloadTaskInput) 
 	if a.settings != nil {
 		st = a.settings.Get()
 	}
-	existingMangas, _ := a.store.ListLibraryManga()
+	existingMangas, err := a.store.ListLibraryManga()
+	if err != nil {
+		logger.Get().Warn("Failed to list library manga during auto-link: %v", err)
+	}
 
+	subPath := strings.Trim(strings.TrimSpace(st.Downloader.DownloadSubPath), `/\`)
 	for _, g := range grouped {
 		targetSrcID := g.targetSrcID
 		if strings.TrimSpace(targetSrcID) == "" {
@@ -1869,11 +1932,15 @@ func (a *App) autoLinkDownloadTasks(inputs []contracts.CreateDownloadTaskInput) 
 		}
 
 		safeManga := downloader.SanitizeFilename(g.title)
-		localMangaID := library.EncodeMangaIDWithSource(targetSrcID, safeManga)
+		relPath := safeManga
+		if subPath != "" {
+			relPath = filepath.ToSlash(filepath.Join(subPath, safeManga))
+		}
+		localMangaID := library.EncodeMangaIDWithSource(targetSrcID, relPath)
 
 		for _, m := range existingMangas {
 			if (m.SourceID == targetSrcID || targetSrcID == "default") &&
-				(strings.EqualFold(m.Title, g.title) || strings.EqualFold(m.RelativePath, safeManga)) {
+				(strings.EqualFold(m.Title, g.title) || strings.EqualFold(m.RelativePath, relPath) || strings.EqualFold(m.RelativePath, safeManga)) {
 				localMangaID = m.ID
 				break
 			}
@@ -1898,7 +1965,9 @@ func (a *App) autoLinkDownloadTasks(inputs []contracts.CreateDownloadTaskInput) 
 				updated = true
 			}
 			if updated {
-				_ = a.store.SaveMangaOnlineLink(existingLink)
+				if saveErr := a.store.SaveMangaOnlineLink(existingLink); saveErr != nil {
+					logger.Get().Warn("Failed to update auto-linked manga %s: %v", localMangaID, saveErr)
+				}
 			}
 		} else {
 			newLink := contracts.MangaOnlineLink{
@@ -1921,30 +1990,6 @@ func (a *App) autoLinkDownloadTasks(inputs []contracts.CreateDownloadTaskInput) 
 	}
 }
 
-func (a *App) autoLinkFromTasks(tasks []contracts.DownloadTask) {
-	if len(tasks) == 0 {
-		return
-	}
-	inputs := make([]contracts.CreateDownloadTaskInput, len(tasks))
-	for i, t := range tasks {
-		inputs[i] = contracts.CreateDownloadTaskInput{
-			Source:         t.Source,
-			MangaID:        t.MangaID,
-			MangaTitle:     t.MangaTitle,
-			ChapterID:      t.ChapterID,
-			ChapterTitle:   t.ChapterTitle,
-			ChapterNumber:  t.ChapterNumber,
-			ChapterGroup:   t.ChapterGroup,
-			TargetSourceID: t.TargetSourceID,
-		}
-	}
-	a.autoLinkDownloadTasks(inputs)
-}
-
-func (a *App) CheckMangaUpdates(mangaID string) (int, error) {
-	return a.checkMangaUpdates(a.ensureLifecycle(), mangaID)
-}
-
 func (a *App) cleanupMissingLocalMangaLink(mangaID string, onlineTitle string) {
 	if err := a.store.DeleteMangaOnlineLink(mangaID); err != nil {
 		logger.Get().Warn("Failed to remove update check link for deleted local manga %s (%s): %v", mangaID, onlineTitle, err)
@@ -1956,6 +2001,9 @@ func (a *App) cleanupMissingLocalMangaLink(mangaID string, onlineTitle string) {
 func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error) {
 	if err := a.ensureReady(); err != nil {
 		return 0, err
+	}
+	if a.downloads == nil {
+		return 0, fmt.Errorf("download manager not initialized")
 	}
 	link, found, err := a.store.GetMangaOnlineLink(mangaID)
 	if err != nil || !found {
@@ -1995,15 +2043,18 @@ func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error
 		return 0, nil
 	}
 	if _, statErr := os.Stat(matchedSource.Path); statErr != nil {
-		if os.IsNotExist(statErr) {
-			logger.Get().Info("Skip update check for manga %s (%s): source root %s is currently unavailable", mangaID, link.OnlineTitle, matchedSource.Path)
-			return 0, nil
-		}
-	} else {
-		if _, resolveErr := library.ResolveDirectoryPathWithSources(activeSources, mangaID); resolveErr != nil {
+		// Any stat error on the source root (unmounted NAS, transient I/O, permissions) means
+		// we must skip rather than mistakenly deleting the link.
+		logger.Get().Info("Skip update check for manga %s (%s): source root %s is currently unavailable (%v)", mangaID, link.OnlineTitle, matchedSource.Path, statErr)
+		return 0, nil
+	}
+	if _, resolveErr := library.ResolveDirectoryPathWithSources(activeSources, mangaID); resolveErr != nil {
+		if os.IsNotExist(resolveErr) || strings.Contains(resolveErr.Error(), "not found") {
 			a.cleanupMissingLocalMangaLink(mangaID, link.OnlineTitle)
-			return 0, nil
+		} else {
+			logger.Get().Warn("Skip update check for manga %s (%s): resolve error: %v", mangaID, link.OnlineTitle, resolveErr)
 		}
+		return 0, nil
 	}
 
 	onlineChapters, manifestPtr, err := a.getOnlineMangaChaptersWithManifest(
@@ -2015,10 +2066,12 @@ func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error
 	if manifestPtr == nil {
 		return 0, fmt.Errorf("get local manifest: no local chapters found")
 	}
-	manifest := *manifestPtr
 
-	// Filter tasks already queued and collect downloaded groups
-	existingTasks, _ := a.downloads.GetTasks()
+	// Filter tasks already active/completed (allow retrying previously failed tasks) and collect downloaded groups.
+	existingTasks, taskErr := a.downloads.GetTasks()
+	if taskErr != nil {
+		logger.Get().Warn("Failed to read existing download tasks for %s: %v", mangaID, taskErr)
+	}
 	existingTaskChapters := make(map[string]bool)
 	downloadedGroups := make(map[string]bool)
 	for _, t := range existingTasks {
@@ -2031,153 +2084,50 @@ func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error
 		}
 	}
 
-	groupLocalNumbers := make(map[string]map[float64]bool)
-	groupMaxNumber := make(map[string]float64)
-	allLocalNumbers := make(map[float64]bool)
-	var globalMaxLocalNumber float64 = -1
-	localDownloadedChapterIDs := make(map[string]bool)
-
-	// Collect known groups from online chapters
 	knownGroups := make(map[string]bool)
 	for _, ch := range onlineChapters {
-		g := strings.TrimSpace(ch.Group)
-		if g != "" {
+		if g := strings.TrimSpace(ch.Group); g != "" {
 			knownGroups[g] = true
 		}
 	}
 
-	type localChapterInfo struct {
-		title     string
-		localPath string
-		number    float64
-		group     string
-	}
-	var localChapters []localChapterInfo
-
-	for _, ch := range manifest.Chapters {
-		allLocalNumbers[ch.Number] = true
-		if ch.Number > globalMaxLocalNumber {
-			globalMaxLocalNumber = ch.Number
-		}
-
-		if strings.HasPrefix(ch.Notes, "{") {
-			var notes contracts.ComicInfoNotes
-			if err := json.Unmarshal([]byte(ch.Notes), &notes); err == nil && notes.ChapterID != "" {
-				localDownloadedChapterIDs[notes.ChapterID] = true
-			}
-		}
-
-		var matchedGroup string
-		if ch.Group != "" {
-			if knownGroups[ch.Group] {
-				matchedGroup = ch.Group
-			} else {
-				for g := range knownGroups {
-					if strings.EqualFold(ch.Group, g) {
-						matchedGroup = g
-						break
-					}
-				}
-			}
-		}
-		if matchedGroup == "" {
-			for g := range knownGroups {
-				if strings.Contains(ch.LocalPath, g) || strings.Contains(ch.Title, g) {
-					matchedGroup = g
-					break
-				}
-			}
-		}
-		if matchedGroup != "" {
-			downloadedGroups[matchedGroup] = true
-			if groupLocalNumbers[matchedGroup] == nil {
-				groupLocalNumbers[matchedGroup] = make(map[float64]bool)
-			}
-			groupLocalNumbers[matchedGroup][ch.Number] = true
-			if ch.Number > groupMaxNumber[matchedGroup] {
-				groupMaxNumber[matchedGroup] = ch.Number
-			}
-		}
-
-		localChapters = append(localChapters, localChapterInfo{
-			title:     ch.Title,
-			localPath: ch.LocalPath,
-			number:    ch.Number,
-			group:     matchedGroup,
-		})
+	localIdx := buildLocalChapterIndex(*manifestPtr, knownGroups)
+	for g := range localIdx.groupNumbers {
+		downloadedGroups[g] = true
 	}
 
 	var inputs []contracts.CreateDownloadTaskInput
 	var lastChapterTitle string
 
 	for _, ch := range onlineChapters {
-		if existingTaskChapters[ch.ID] || localDownloadedChapterIDs[ch.ID] {
+		if existingTaskChapters[ch.ID] || localIdx.chapterIDs[ch.ID] {
 			continue
 		}
 
 		grp := strings.TrimSpace(ch.Group)
 		targetGroup := strings.TrimSpace(link.TargetGroup)
 		if targetGroup != "" && !strings.EqualFold(targetGroup, "all") {
-			// If user explicitly configured TargetGroup, strictly match it!
-			matched := false
-			if strings.EqualFold(targetGroup, "default") || targetGroup == "话" {
-				matched = strings.EqualFold(grp, "default") || grp == "话" || grp == ""
-			} else if strings.EqualFold(targetGroup, "tankobon") || targetGroup == "单行本" || targetGroup == "卷" {
-				matched = strings.EqualFold(grp, "tankobon") || grp == "单行本" || grp == "卷"
-			} else {
-				matched = strings.EqualFold(grp, targetGroup)
-			}
-			if !matched {
+			if !matchesTargetGroup(grp, targetGroup) {
 				continue
 			}
 		} else if len(downloadedGroups) > 0 && grp != "" && !downloadedGroups[grp] {
-			// If user previously downloaded specific groups, only auto-follow new chapters in those groups
 			continue
 		}
 
-		locNums := groupLocalNumbers[grp]
-		maxNum, hasGroupMax := groupMaxNumber[grp]
+		maxNum, hasGroupMax := localIdx.groupMaxNumber[grp]
 		if !hasGroupMax {
-			locNums = allLocalNumbers
-			maxNum = globalMaxLocalNumber
+			maxNum = localIdx.maxNumber
 		}
 		if link.BaselineChapterNumber > maxNum {
 			maxNum = link.BaselineChapterNumber
 		}
 
-		effectiveChapterNumber := ch.Number
-		if effectiveChapterNumber <= 0 {
-			if semanticNum := downloader.ExtractChapterNumber(ch.Title, -1); semanticNum >= 0 {
-				effectiveChapterNumber = semanticNum
-			}
+		effectiveChapterNumber := effectiveOnlineChapterNumber(ch)
+		if localIdx.hasOnlineChapter(ch, true) {
+			continue
 		}
 
-		alreadyDownloaded := false
-		if locNums != nil && ((ch.Number > 0 && locNums[ch.Number]) || (effectiveChapterNumber > 0 && locNums[effectiveChapterNumber])) {
-			alreadyDownloaded = true
-		} else {
-			for _, locCh := range localChapters {
-				if grp != "" && locCh.group != "" && !strings.EqualFold(locCh.group, grp) {
-					continue
-				}
-				if downloader.MatchChapterTitle(ch.Title, locCh.title, locCh.localPath) {
-					alreadyDownloaded = true
-					break
-				}
-			}
-		}
-
-		shouldDownload := false
-		if !alreadyDownloaded {
-			if link.FollowPolicy == "fill_gaps" {
-				shouldDownload = true
-			} else { // latest_only default
-				if effectiveChapterNumber > maxNum {
-					shouldDownload = true
-				}
-			}
-		}
-
+		shouldDownload := link.FollowPolicy == "fill_gaps" || effectiveChapterNumber > maxNum
 		if shouldDownload {
 			inputs = append(inputs, contracts.CreateDownloadTaskInput{
 				Source:         link.OnlineSource,
@@ -2203,7 +2153,9 @@ func (a *App) checkMangaUpdates(ctx context.Context, mangaID string) (int, error
 	if lastChapterTitle != "" {
 		link.LastNotifiedChapter = lastChapterTitle
 	}
-	_ = a.store.SaveMangaOnlineLink(link)
+	if err := a.store.SaveMangaOnlineLink(link); err != nil {
+		logger.Get().Warn("Failed to persist update check timestamp for %s: %v", mangaID, err)
+	}
 
 	return len(inputs), nil
 }
@@ -2315,12 +2267,11 @@ func (a *App) OpenLogDirectory() error {
 	if logDir == "" {
 		return fmt.Errorf("log directory not initialized")
 	}
-	_ = os.MkdirAll(logDir, 0o755)
-
-	if wailsApp := application.Get(); wailsApp != nil && wailsApp.Env != nil {
-		return wailsApp.Env.OpenFileManager(logDir, false)
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return fmt.Errorf("create log directory: %w", err)
 	}
-	return library.FileOpener(logDir)
+
+	return openPathInFileManager(logDir)
 }
 
 func (a *App) ToggleMangaAutoFollow(mangaID string) (bool, error) {
@@ -2365,7 +2316,9 @@ func (a *App) LoginCopyManga(username string, password string) (contracts.CopyMa
 		return contracts.CopyMangaLoginResult{Success: false}, fmt.Errorf("copymanga client not initialized")
 	}
 
-	token, err := a.copyManga.LoginUser(context.Background(), username, password)
+	ctx, cancel := context.WithTimeout(a.ensureLifecycle(), 15*time.Second)
+	defer cancel()
+	token, err := a.copyManga.LoginUser(ctx, username, password)
 	if err != nil {
 		return contracts.CopyMangaLoginResult{Success: false}, fmt.Errorf("login failed: %w", err)
 	}
@@ -2376,11 +2329,12 @@ func (a *App) LoginCopyManga(username string, password string) (contracts.CopyMa
 		return contracts.CopyMangaLoginResult{Success: false}, fmt.Errorf("encrypt password: %w", err)
 	}
 
-	st := a.settings.Get()
-	st.Downloader.CopyMangaUsername = username
-	st.Downloader.CopyMangaPasswordEncrypted = encPwd
-	st.Downloader.CopyMangaToken = token
-	updated, err := a.settings.Update(st)
+	updated, err := a.settings.UpdateFunc(func(st *contracts.AppSettings) error {
+		st.Downloader.CopyMangaUsername = username
+		st.Downloader.CopyMangaPasswordEncrypted = encPwd
+		st.Downloader.CopyMangaToken = token
+		return nil
+	})
 	if err != nil {
 		return contracts.CopyMangaLoginResult{Success: false}, fmt.Errorf("persist credentials: %w", err)
 	}
@@ -2390,11 +2344,10 @@ func (a *App) LoginCopyManga(username string, password string) (contracts.CopyMa
 	a.emit(contracts.EventSettingsUpdated, updated)
 
 	return contracts.CopyMangaLoginResult{
-		Success:   true,
-		Username:  username,
-		Token:     token,
-		IsDevMode: a.GetIsDevMode(),
-		Message:   "login_success",
+		Success:  true,
+		Username: username,
+		Token:    token,
+		Message:  "login_success",
 	}, nil
 }
 
@@ -2403,11 +2356,12 @@ func (a *App) LogoutCopyManga() error {
 		return err
 	}
 
-	st := a.settings.Get()
-	st.Downloader.CopyMangaUsername = ""
-	st.Downloader.CopyMangaPasswordEncrypted = ""
-	st.Downloader.CopyMangaToken = ""
-	updated, err := a.settings.Update(st)
+	updated, err := a.settings.UpdateFunc(func(st *contracts.AppSettings) error {
+		st.Downloader.CopyMangaUsername = ""
+		st.Downloader.CopyMangaPasswordEncrypted = ""
+		st.Downloader.CopyMangaToken = ""
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("clear credentials: %w", err)
 	}
@@ -2419,35 +2373,20 @@ func (a *App) LogoutCopyManga() error {
 	return nil
 }
 
-func (a *App) GetIsDevMode() bool {
-	a.devModeLock.RLock()
-	defer a.devModeLock.RUnlock()
-	return a.isDevMode
-}
-
-func (a *App) SetDevMode(enabled bool) error {
-	a.devModeLock.Lock()
-	a.isDevMode = enabled
-	a.devModeLock.Unlock()
-	logger.Get().Info("Developer mode updated to %v", enabled)
-	return nil
-}
-
 func (a *App) GetDevInfo() (contracts.DevInfo, error) {
-	a.devModeLock.RLock()
-	isDev := a.isDevMode
-	a.devModeLock.RUnlock()
-
 	machineID := crypto.GetMachineID()
 	keySource, keyFingerprint := crypto.GetKeyFingerprint(machineID, "root")
 	accountCount := 0
 	if a.store != nil {
-		accounts, _ := a.store.GetCopyMangaAccounts()
-		accountCount = len(accounts)
+		accounts, err := a.store.GetCopyMangaAccounts()
+		if err != nil {
+			logger.Get().Warn("Failed to count CopyManga accounts for DevInfo: %v", err)
+		} else {
+			accountCount = len(accounts)
+		}
 	}
 
 	return contracts.DevInfo{
-		IsDevMode:      isDev,
 		KeySource:      keySource,
 		KeyFingerprint: keyFingerprint,
 		MachineID:      machineID,
@@ -2488,12 +2427,17 @@ func (a *App) AddCopyMangaAccount(username string, password string, token string
 	if username == "" {
 		return fmt.Errorf("username cannot be empty")
 	}
+	if password == "" && token == "" {
+		return fmt.Errorf("password or token is required")
+	}
 
 	if token == "" && password != "" {
 		if a.copyManga == nil {
 			return fmt.Errorf("copymanga client not initialized")
 		}
-		tok, err := a.copyManga.LoginUser(context.Background(), username, password)
+		ctx, cancel := context.WithTimeout(a.ensureLifecycle(), 15*time.Second)
+		defer cancel()
+		tok, err := a.copyManga.LoginUser(ctx, username, password)
 		if err != nil {
 			return fmt.Errorf("login account: %w", err)
 		}
