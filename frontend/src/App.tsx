@@ -751,7 +751,7 @@ export default function App() {
 
       <div className="relative flex-1 min-h-0 overflow-hidden">
         {selectedLibraryID && readerQuery.isLoading ? (
-          <div className="flex h-full flex-col items-center justify-center bg-background text-muted-foreground animate-in fade-in-50 duration-150 gap-2.5">
+          <div className="flex h-full flex-col items-center justify-center bg-background text-muted-foreground gap-2.5">
             <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-card border border-border/80 shadow-xs">
               <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
             </div>

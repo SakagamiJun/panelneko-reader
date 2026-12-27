@@ -281,7 +281,7 @@ export function ReaderTopBar({
           </Button>
 
           {jumpOpen && (
-            <div className="absolute right-0 top-full mt-2 w-72 rounded-xl border border-border/80 bg-card/95 p-3.5 shadow-2xl backdrop-blur-2xl z-40 space-y-3 animate-in fade-in-0 zoom-in-95 duration-100">
+            <div className="absolute right-0 top-full mt-2 w-72 rounded-xl border border-border/80 bg-card/95 p-3.5 shadow-2xl backdrop-blur-2xl z-40 space-y-3">
               <div className="flex items-center justify-between text-xs font-semibold text-muted-foreground pb-0.5">
                 <span>{t("reader.jumpTitle")}</span>
                 <span className="font-mono text-foreground font-medium">{currentPage} / {totalPages}</span>
@@ -366,7 +366,7 @@ export function ReaderTopBar({
           </Button>
 
           {settingsOpen && (
-            <div className="absolute right-0 top-full mt-2 w-80 rounded-xl border border-border/80 bg-card/95 p-3.5 shadow-2xl backdrop-blur-2xl z-40 space-y-3.5 animate-in fade-in-0 zoom-in-95 duration-100">
+            <div className="absolute right-0 top-full mt-2 w-80 rounded-xl border border-border/80 bg-card/95 p-3.5 shadow-2xl backdrop-blur-2xl z-40 space-y-3.5">
               <div className="text-xs font-bold text-foreground border-b border-border/60 pb-2">
                 {t("settings.readerPreferences")}
               </div>

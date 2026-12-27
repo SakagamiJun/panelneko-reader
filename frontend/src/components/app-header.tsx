@@ -662,7 +662,7 @@ export function AppHeader({
 
                 {isSourceMenuOpen && (
                   <div
-                    className="absolute left-0 top-full mt-1.5 w-72 rounded-xl border border-border/80 bg-card shadow-xl p-1 z-50 animate-in fade-in-0 zoom-in-95 origin-top-left"
+                    className="absolute left-0 top-full mt-1.5 w-72 rounded-xl border border-border/80 bg-card shadow-xl p-1 z-50 origin-top-left"
                     role="menu"
                   >
                     {/* All Directories Item */}
@@ -834,7 +834,7 @@ export function AppHeader({
 
             {isOfflineMenuOpen && (
               <div
-                className="absolute left-0 top-full mt-1.5 w-72 rounded-xl border border-border/80 bg-card shadow-xl p-3 z-50 animate-in fade-in-0 zoom-in-95 origin-top-left space-y-2.5 text-xs select-none"
+                className="absolute left-0 top-full mt-1.5 w-72 rounded-xl border border-border/80 bg-card shadow-xl p-3 z-50 origin-top-left space-y-2.5 text-xs select-none"
                 role="dialog"
               >
                 <div className="flex items-start gap-2">
@@ -925,7 +925,7 @@ export function AppHeader({
         {/* Dropdown Popover */}
         {isSearchFocused && trimmedQuery && (
           <div
-            className="absolute left-0 top-full mt-1.5 w-full min-w-[320px] max-w-md rounded-xl border border-border/80 bg-card/95 shadow-xl backdrop-blur-xl p-1 z-50 animate-in fade-in-0 zoom-in-95 origin-top-left"
+            className="absolute left-0 top-full mt-1.5 w-full min-w-[320px] max-w-md rounded-xl border border-border/80 bg-card/95 shadow-xl backdrop-blur-xl p-1 z-50 origin-top-left"
             role="listbox"
           >
             {/* Section 1: Local manga */}

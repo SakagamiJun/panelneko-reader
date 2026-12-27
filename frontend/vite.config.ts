@@ -15,7 +15,6 @@ export default defineConfig({
     cssMinify: true,
   },
   test: {
-    environment: "jsdom",
-    setupFiles: "./src/test/setup.ts",
+    environment: "node",
   },
 });

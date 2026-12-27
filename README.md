@@ -2,7 +2,7 @@
   <img src="./build/appicon.png" width="256" alt="PanelNeko Logo" />
   <h1>PANELNEKO READER</h1>
   <p><strong>A Modern, Minimalist, and High-Performance Offline Manga Reader</strong></p>
-  <img alt="Go" src="https://img.shields.io/badge/Go-1.21+-00ADD8?style=flat-square&logo=go" />
+  <img alt="Go" src="https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat-square&logo=go" />
   <img alt="Wails" src="https://img.shields.io/badge/Framework-Wails_v3-ED2024?style=flat-square" />
   <img alt="React" src="https://img.shields.io/badge/Frontend-React-61DAFB?style=flat-square&logo=react&logoColor=black" />
   <img alt="i18n" src="https://img.shields.io/badge/i18n-zh--Hans%20%7C%20en%20%7C%20ja-34C759?style=flat-square" />
@@ -31,7 +31,11 @@ PanelNeko strips away unnecessary bloat in favor of native speed, extreme focus,
 * **Dual Reading Modes**
   Choose between continuous vertical scroll (Webtoon style) with smart pre-caching, or traditional side-by-side paged layouts.
 * **Direct Archive Access**
-  Natively unpacks and renders local chapter folders and `.zip` / `.cbz` archives without manual extraction.
+  Natively unpacks and renders local chapter folders and `.zip` / `.cbz` / `.rar` / `.cbr` archives without manual extraction, with optional cover thumbnail caching.
+* **Multi-Source Library & Collections**
+  Mount multiple local directories, external drives, or network shares simultaneously with collection grouping and offline detection.
+* **Online Search & CBZ Downloader**
+  Optional built-in search, CBZ packaging with `ComicInfo.xml` metadata, and follow-up update checking for online sources.
 * **Intelligent State Management**
   Powered by an embedded SQLite engine, the application automatically tracks and restores your exact reading progress on a per-book basis.
 * **Fluid Interface**
@@ -62,7 +66,7 @@ brew install panelneko
 *(Note: Run `brew trust SakagamiJun/tap` to trust the repository as required by recent Homebrew updates)*
 ### Environment Requirements
 
-* [Go](https://go.dev/doc/install) (1.21 or later)
+* [Go](https://go.dev/doc/install) (1.26 or later)
 * [Bun](https://bun.sh/)
 * [Wails v3 CLI](https://v3.wails.io/)
 

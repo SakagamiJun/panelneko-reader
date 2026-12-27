@@ -181,7 +181,7 @@ export function DownloadPopover({
       role="region"
       aria-label={t("downloader.managerTitle")}
       className={cn(
-        "flex flex-col w-[460px] sm:w-[480px] max-w-[calc(100vw-2rem)] rounded-xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none animate-in fade-in-0 zoom-in-95",
+        "flex flex-col w-[460px] sm:w-[480px] max-w-[calc(100vw-2rem)] rounded-xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none",
         className
       )}
     >
@@ -360,7 +360,7 @@ export function DownloadPopover({
       {updateFeedback && (
         <div
           className={cn(
-            "flex items-center gap-2 px-3 py-1.5 text-[11px] border-b animate-in fade-in-50",
+            "flex items-center gap-2 px-3 py-1.5 text-[11px] border-b",
             updateFeedback.type === "success" &&
               "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/20",
             updateFeedback.type === "none" &&

@@ -231,7 +231,7 @@ export function LibraryGrid({
 
   if (loading) {
     return (
-      <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center animate-in fade-in-50 duration-200">
+      <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center">
         <div className="flex items-center justify-center mb-4">
           <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-card border border-border/80 shadow-xs">
             <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -250,7 +250,7 @@ export function LibraryGrid({
   // Search yielded no results
   if (items.length === 0 && searchQuery) {
     return (
-      <div className="flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground animate-in fade-in-50 duration-200">
+      <div className="flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
         <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-card border border-border/80 shadow-xs mb-3 text-muted-foreground">
           <Search className="h-5 w-5" />
         </div>
@@ -284,7 +284,7 @@ export function LibraryGrid({
   // Completely empty library
   if (items.length === 0 && totalItemsCount === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground animate-in fade-in-50 duration-200">
+      <div className="flex h-full flex-col items-center justify-center p-6 text-center text-muted-foreground">
         <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-card border border-border/80 shadow-xs mb-3 text-muted-foreground">
           <BookImage className="h-5 w-5" />
         </div>

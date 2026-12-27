@@ -12,12 +12,12 @@ priority: "extra"
 maintainer: ${GIT_COMMITTER_NAME} <${GIT_COMMITTER_EMAIL}>
 description: "A modern, high-performance manga and comic reader."
 vendor: "PanelNeko"
-homepage: "https://wails.io"
+homepage: "https://github.com/SakagamiJun/panelneko-reader"
 license: "MIT"
 release: "1"
 
 contents:
-  - src: "./bin/panelneko-reader"
+  - src: "./build/bin/panelneko-reader"
     dst: "/usr/local/bin/panelneko-reader"
   - src: "./build/appicon.png"
     dst: "/usr/share/icons/hicolor/128x128/apps/panelneko-reader.png"
@@ -42,13 +42,6 @@ overrides:
     depends:
       - gtk4
       - webkitgtk-6.0
-
-# scripts section to ensure desktop database is updated after install
-scripts:
-  postinstall: "./build/linux/nfpm/scripts/postinstall.sh"
-  # You can also add preremove, postremove if needed
-  # preremove: "./build/linux/nfpm/scripts/preremove.sh"
-  # postremove: "./build/linux/nfpm/scripts/postremove.sh"
 
 # If you build your app with -tags gtk3 (legacy WebKit2GTK 4.1 stack — supported through v3.0.x, removed in v3.1),
 # replace the depends/overrides above with these:

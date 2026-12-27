@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches:
-      - "**"
+      - main
 
 permissions:
   contents: read
@@ -49,4 +49,4 @@ jobs:
         run: bun run build
 
       - name: Test Go
-        run: go test ./...
+        run: go test -race ./...

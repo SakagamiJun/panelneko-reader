@@ -120,10 +120,14 @@ if (fs.existsSync(winInfoPath)) {
 const winManifestPath = path.join(__dirname, 'windows', 'wails.exe.manifest');
 if (fs.existsSync(winManifestPath)) {
   try {
+    // Windows SxS assemblyIdentity version must be strictly 4-part numeric (X.Y.Z.W)
+    const numericParts = version.split('-')[0].split('.').map((p) => /^\d+$/.test(p) ? p : '0');
+    while (numericParts.length < 4) numericParts.push('0');
+    const manifestVersion = numericParts.slice(0, 4).join('.');
     let manifest = fs.readFileSync(winManifestPath, 'utf8');
-    manifest = manifest.replace(/(<assemblyIdentity[^>]*\bversion=)["'][^"']+["']/, `$1"${version}"`);
+    manifest = manifest.replace(/(<assemblyIdentity[^>]*\bversion=)["'][^"']+["']/, `$1"${manifestVersion}"`);
     fs.writeFileSync(winManifestPath, manifest, 'utf8');
-    console.log(`Successfully updated build/windows/wails.exe.manifest to version ${version}`);
+    console.log(`Successfully updated build/windows/wails.exe.manifest to version ${manifestVersion}`);
   } catch (err) {
     console.error(`Error updating build/windows/wails.exe.manifest: ${err.message}`);
   }
