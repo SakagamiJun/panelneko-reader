@@ -16,26 +16,15 @@ import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { appAdapter } from "@/lib/api";
-import type {
-  AppSettings,
-  LibrarySource,
-  SourceType,
-} from "@/lib/contracts";
+import type { AppSettings, LibrarySource } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 
 export interface SourcesTabProps {
   form: AppSettings;
-  updateField: <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => void;
-  onUpdateForm: (newSettings: AppSettings) => void;
-  onSave: (settings: AppSettings) => void;
+  onSyncSettings: (updated: AppSettings) => void;
 }
 
-export function SourcesTab({
-  form,
-  updateField,
-  onUpdateForm,
-  onSave,
-}: SourcesTabProps) {
+export function SourcesTab({ form, onSyncSettings }: SourcesTabProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
 
@@ -43,13 +32,16 @@ export function SourcesTab({
   const [newSourcePath, setNewSourcePath] = useState("");
   const [newSourceName, setNewSourceName] = useState("");
   const [newSourceReadOnly, setNewSourceReadOnly] = useState(false);
-  const [newSourceType, setNewSourceType] = useState<SourceType>("local");
   const [sourceOpError, setSourceOpError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const [editingSourceId, setEditingSourceId] = useState<string | null>(null);
   const [editingSourceName, setEditingSourceName] = useState("");
   const [sourceToDelete, setSourceToDelete] = useState<LibrarySource | null>(null);
+  const [isDeletingSource, setIsDeletingSource] = useState(false);
   const [scanningSourceId, setScanningSourceId] = useState<string | null>(null);
+
+  const formatError = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
   const handleBrowseNewSource = async () => {
     try {
@@ -60,7 +52,7 @@ export function SourcesTab({
         setNewSourcePath(selected);
         if (!newSourceName) {
           const parts = selected.replace(/[\\/]+$/, "").split(/[\\/]/);
-          let base = parts[parts.length - 1] || "Manga Library";
+          let base = parts[parts.length - 1] || t("library.title");
           const existingNames = new Set((form.librarySources ?? []).map((s) => s.name));
           if (existingNames.has(base)) {
             const parent = parts.length > 1 ? parts[parts.length - 2] : "";
@@ -78,50 +70,50 @@ export function SourcesTab({
         }
       }
     } catch (err) {
-      console.error("Failed to select directory:", err);
+      setSourceOpError(formatError(err));
     }
   };
 
   const handleAddSourceSubmit = async () => {
     if (!newSourcePath.trim()) return;
     setSourceOpError(null);
+    setActionError(null);
     try {
       const updated = await appAdapter.addLibrarySource({
         id: "",
         name: newSourceName.trim(),
         path: newSourcePath.trim(),
-        type: newSourceType,
+        type: "local",
         readOnly: newSourceReadOnly,
         enabled: true,
       });
-      onUpdateForm(updated);
-      onSave(updated);
+      onSyncSettings(updated);
       void queryClient.invalidateQueries({ queryKey: ["library"] });
       setIsAddingSource(false);
       setNewSourceName("");
       setNewSourcePath("");
       setNewSourceReadOnly(false);
-      setNewSourceType("local");
     } catch (err: unknown) {
-      setSourceOpError(err instanceof Error ? err.message : String(err));
+      setSourceOpError(formatError(err));
     }
   };
 
   const handleToggleSourceEnabled = async (source: LibrarySource) => {
+    setActionError(null);
     try {
       const updated = await appAdapter.updateLibrarySource({
         ...source,
         enabled: !source.enabled,
       });
-      onUpdateForm(updated);
-      onSave(updated);
+      onSyncSettings(updated);
       void queryClient.invalidateQueries({ queryKey: ["library"] });
     } catch (err) {
-      console.error("Failed to toggle source:", err);
+      setActionError(formatError(err));
     }
   };
 
   const handleRelocateSource = async (source: LibrarySource) => {
+    setActionError(null);
     try {
       const selected = await appAdapter.selectDirectory({
         title: t("settings.selectMangaDirectory"),
@@ -129,56 +121,59 @@ export function SourcesTab({
       });
       if (selected && selected !== source.path) {
         const updated = await appAdapter.relocateLibrarySource(source.id, selected);
-        onUpdateForm(updated);
-        onSave(updated);
+        onSyncSettings(updated);
         void queryClient.invalidateQueries({ queryKey: ["library"] });
       }
     } catch (err) {
-      console.error("Failed to relocate source:", err);
+      setActionError(formatError(err));
     }
   };
 
   const handleRescanSource = async (sourceId: string) => {
+    setActionError(null);
     setScanningSourceId(sourceId);
     try {
       await appAdapter.rescanSource(sourceId);
       const fresh = await appAdapter.getSettings();
-      onUpdateForm(fresh);
-      onSave(fresh);
+      onSyncSettings(fresh);
       void queryClient.invalidateQueries({ queryKey: ["library"] });
     } catch (err) {
-      console.error("Failed to rescan source:", err);
+      setActionError(formatError(err));
     } finally {
       setScanningSourceId(null);
     }
   };
 
   const handleConfirmDeleteSource = async () => {
-    if (!sourceToDelete) return;
+    if (!sourceToDelete || isDeletingSource) return;
+    setActionError(null);
+    setIsDeletingSource(true);
     try {
       const updated = await appAdapter.removeLibrarySource(sourceToDelete.id);
-      onUpdateForm(updated);
-      onSave(updated);
+      onSyncSettings(updated);
       void queryClient.invalidateQueries({ queryKey: ["library"] });
       setSourceToDelete(null);
     } catch (err) {
-      console.error("Failed to remove source:", err);
+      setActionError(formatError(err));
+      setSourceToDelete(null);
+    } finally {
+      setIsDeletingSource(false);
     }
   };
 
   const handleSaveSourceName = async (source: LibrarySource) => {
     const trimmed = editingSourceName.trim();
     if (!trimmed) return;
+    setActionError(null);
     try {
       const updated = await appAdapter.updateLibrarySource({
         ...source,
         name: trimmed,
       });
-      onUpdateForm(updated);
-      onSave(updated);
+      onSyncSettings(updated);
       setEditingSourceId(null);
     } catch (err) {
-      console.error("Failed to update source alias:", err);
+      setActionError(formatError(err));
     }
   };
 
@@ -199,6 +194,7 @@ export function SourcesTab({
           variant="primary"
           onClick={() => {
             setSourceOpError(null);
+            setActionError(null);
             setIsAddingSource(true);
           }}
           className="gap-1.5 shrink-0"
@@ -208,9 +204,26 @@ export function SourcesTab({
         </Button>
       </div>
 
+      {actionError && (
+        <div className="text-[11px] text-danger bg-danger/10 border border-danger/20 rounded-lg p-2.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-danger/70 hover:text-danger shrink-0 cursor-pointer"
+            aria-label={t("app.close")}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Add Source Inline Card */}
       {isAddingSource && (
-        <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 space-y-3.5 animate-in fade-in-50 zoom-in-95 duration-150">
+        <div className="rounded-xl border border-primary/30 bg-primary/5 p-4 space-y-3.5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Folder className="h-4 w-4 text-primary" />
@@ -224,6 +237,7 @@ export function SourcesTab({
               variant="ghost"
               onClick={() => setIsAddingSource(false)}
               className="h-6 w-6 p-0 text-muted-foreground hover:text-foreground"
+              aria-label={t("app.close")}
             >
               <X className="h-3.5 w-3.5" />
             </Button>
@@ -256,7 +270,7 @@ export function SourcesTab({
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={handleBrowseNewSource}
+                  onClick={() => void handleBrowseNewSource()}
                   className="gap-1.5 shrink-0 h-8 text-xs"
                 >
                   <Folder className="h-3.5 w-3.5" />
@@ -308,7 +322,7 @@ export function SourcesTab({
               size="xs"
               variant="primary"
               disabled={!newSourcePath.trim()}
-              onClick={handleAddSourceSubmit}
+              onClick={() => void handleAddSourceSubmit()}
               className="h-7 px-3 text-xs"
             >
               {t("library.confirm")}
@@ -349,8 +363,14 @@ export function SourcesTab({
                         className="h-7 text-xs flex-1"
                         autoFocus
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") handleSaveSourceName(source);
-                          if (e.key === "Escape") setEditingSourceId(null);
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSaveSourceName(source);
+                          } else if (e.key === "Escape") {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setEditingSourceId(null);
+                          }
                         }}
                       />
                       <Button
@@ -358,7 +378,7 @@ export function SourcesTab({
                         size="xs"
                         variant="primary"
                         className="h-7 px-2 text-[10px]"
-                        onClick={() => handleSaveSourceName(source)}
+                        onClick={() => void handleSaveSourceName(source)}
                       >
                         {t("settings.sourceSave")}
                       </Button>
@@ -395,16 +415,17 @@ export function SourcesTab({
                         }}
                         className="p-1 rounded text-muted-foreground/60 hover:text-foreground hover:bg-muted/50 transition-colors shrink-0"
                         title={t("settings.sourceEditName")}
+                        aria-label={t("settings.sourceEditName")}
                       >
                         <Pencil className="h-3 w-3" />
                       </button>
                       {isDefault && (
-                        <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-primary/10 text-primary border border-primary/20 shrink-0">
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-primary/10 text-primary border border-primary/20 shrink-0 leading-none">
                           {t("settings.sourceDefaultBadge")}
                         </span>
                       )}
                       {source.readOnly && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-muted text-muted-foreground border border-border/50 shrink-0">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground border border-border/50 shrink-0 leading-none">
                           {t("settings.sourceReadOnly")}
                         </span>
                       )}
@@ -414,7 +435,7 @@ export function SourcesTab({
                     </div>
                   )}
 
-                    <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2 shrink-0">
                     <span className="text-[11px] text-muted-foreground">
                       {!source.enabled
                         ? t("settings.sourceDisabled")
@@ -424,7 +445,7 @@ export function SourcesTab({
                     </span>
                     <Switch
                       checked={source.enabled}
-                      onChange={() => handleToggleSourceEnabled(source)}
+                      onChange={() => void handleToggleSourceEnabled(source)}
                     />
                   </div>
                 </div>
@@ -459,7 +480,7 @@ export function SourcesTab({
                       type="button"
                       size="xs"
                       variant="outline"
-                      onClick={() => handleRelocateSource(source)}
+                      onClick={() => void handleRelocateSource(source)}
                       className="h-6 px-2 text-[10px] gap-1"
                       title={t("settings.sourceRelocate")}
                     >
@@ -472,7 +493,7 @@ export function SourcesTab({
                       size="xs"
                       variant="outline"
                       disabled={isScanning || !source.enabled}
-                      onClick={() => handleRescanSource(source.id)}
+                      onClick={() => void handleRescanSource(source.id)}
                       className="h-6 px-2 text-[10px] gap-1"
                       title={t("settings.sourceRescan")}
                     >
@@ -480,18 +501,17 @@ export function SourcesTab({
                       <span>{t("settings.sourceRescan")}</span>
                     </Button>
 
-                    {form.librarySources && form.librarySources.length > 1 && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => setSourceToDelete(source)}
-                        className="h-6 w-6 p-0 text-muted-foreground hover:text-danger hover:bg-danger/10"
-                        title={t("settings.sourceRemove")}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </Button>
-                    )}
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setSourceToDelete(source)}
+                      className="h-6 w-6 p-0 text-muted-foreground hover:text-danger hover:bg-danger/10"
+                      title={t("settings.sourceRemove")}
+                      aria-label={t("settings.sourceRemove")}
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </Button>
                   </div>
                 </div>
               </div>
@@ -506,8 +526,9 @@ export function SourcesTab({
         description={t("settings.sourceRemoveConfirmDesc")}
         confirmLabel={t("settings.sourceRemove")}
         cancelLabel={t("library.cancel")}
-        confirmVariant="primary"
-        onConfirm={handleConfirmDeleteSource}
+        confirmVariant="danger"
+        loading={isDeletingSource}
+        onConfirm={() => void handleConfirmDeleteSource()}
         onCancel={() => setSourceToDelete(null)}
       />
     </div>

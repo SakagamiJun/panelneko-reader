@@ -58,8 +58,12 @@ export function OnlineSearchDialog({
   const [allowOverwrite, setAllowOverwrite] = useState(false);
   const [isSubmittingDownload, setIsSubmittingDownload] = useState(false);
   const [visibleChapterCount, setVisibleChapterCount] = useState(200);
+  const [failedCoverIds, setFailedCoverIds] = useState<Set<string>>(new Set());
   const searchRequestRef = useRef(0);
   const chapterRequestRef = useRef(0);
+
+  const copyMangaEnabled = settings?.downloader ? Boolean(settings.downloader.enableCopyManga) : true;
+  const rawMangaEnabled = settings?.downloader ? Boolean(settings.downloader.enableRawManga) : true;
 
   const matchedLocalTitle = useMemo(
     () => chapters.find((c) => c.matchedLocalTitle)?.matchedLocalTitle,
@@ -86,54 +90,7 @@ export function OnlineSearchDialog({
     return chapters.filter((ch) => ch.group === activeGroup);
   }, [chapters, activeGroup]);
 
-  useEffect(() => {
-    setVisibleChapterCount(200);
-  }, [chapters, activeGroup]);
-
   const visibleChapters = displayedChapters.slice(0, visibleChapterCount);
-
-  // Sync initial query and source when opened
-  useEffect(() => {
-    if (open) {
-      searchRequestRef.current += 1;
-      chapterRequestRef.current += 1;
-      const source =
-        initialSource === "klz9" && settings?.downloader?.enableRawManga
-          ? "klz9"
-          : settings?.downloader?.enableCopyManga
-          ? "copymanga"
-          : settings?.downloader?.enableRawManga
-          ? "klz9"
-          : initialSource;
-      setActiveSource(source);
-      setQueryInput(initialQuery);
-      setSelectedManga(null);
-      setChapters([]);
-      setActiveGroup("all");
-      setSelectedChapterIds(new Set());
-      setAllowOverwrite(false);
-      setSearchError(null);
-      setChaptersError(null);
-
-      if (initialQuery.trim()) {
-        void executeSearch(source, initialQuery.trim());
-      } else {
-        setSearchResults([]);
-      }
-    }
-  }, [open, initialSource, initialQuery, settings?.downloader?.enableCopyManga, settings?.downloader?.enableRawManga]);
-
-  // Handle Escape key to close
-  useEffect(() => {
-    if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
 
   const executeSearch = useCallback(
     async (source: "copymanga" | "klz9", query: string) => {
@@ -141,10 +98,14 @@ export function OnlineSearchDialog({
       const requestID = ++searchRequestRef.current;
       chapterRequestRef.current += 1;
       setSearching(true);
+      setLoadingChapters(false);
       setSearchError(null);
       setSelectedManga(null);
       setChapters([]);
+      setActiveGroup("all");
+      setVisibleChapterCount(200);
       setSelectedChapterIds(new Set());
+      setFailedCoverIds(new Set());
 
       try {
         const res = await appAdapter.searchOnlineManga(source, query.trim(), 1);
@@ -163,12 +124,73 @@ export function OnlineSearchDialog({
     []
   );
 
+  // Sync initial query and source when opened
+  useEffect(() => {
+    if (open) {
+      searchRequestRef.current += 1;
+      chapterRequestRef.current += 1;
+      const source =
+        initialSource === "klz9" && settings?.downloader?.enableRawManga
+          ? "klz9"
+          : settings?.downloader?.enableCopyManga
+          ? "copymanga"
+          : settings?.downloader?.enableRawManga
+          ? "klz9"
+          : initialSource;
+      setActiveSource(source);
+      setQueryInput(initialQuery);
+      setSearching(false);
+      setLoadingChapters(false);
+      setSelectedManga(null);
+      setChapters([]);
+      setActiveGroup("all");
+      setVisibleChapterCount(200);
+      setSelectedChapterIds(new Set());
+      setAllowOverwrite(false);
+      setSearchError(null);
+      setChaptersError(null);
+      setFailedCoverIds(new Set());
+
+      if (initialQuery.trim()) {
+        void executeSearch(source, initialQuery.trim());
+      } else {
+        setSearchResults([]);
+      }
+    } else {
+      searchRequestRef.current += 1;
+      chapterRequestRef.current += 1;
+      setSearching(false);
+      setLoadingChapters(false);
+    }
+  }, [
+    open,
+    initialSource,
+    initialQuery,
+    settings?.downloader?.enableCopyManga,
+    settings?.downloader?.enableRawManga,
+    executeSearch,
+  ]);
+
+  // Handle Escape key to close
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [open, onClose]);
+
   const handleSelectManga = async (manga: OnlineMangaItem) => {
     const requestID = ++chapterRequestRef.current;
     setSelectedManga(manga);
     setLoadingChapters(true);
     setChaptersError(null);
     setActiveGroup("all");
+    setVisibleChapterCount(200);
     setSelectedChapterIds(new Set());
     setAllowOverwrite(false);
 
@@ -283,13 +305,14 @@ export function OnlineSearchDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md animate-in fade-in duration-150 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md p-4"
       onClick={onClose}
     >
       <div
-        className="relative flex flex-col w-[960px] max-w-[96vw] h-[640px] max-h-[90vh] rounded-2xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none animate-in zoom-in-95 duration-150 text-foreground"
+        className="relative flex flex-col w-[960px] max-w-[96vw] h-[640px] max-h-[90vh] rounded-2xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none text-foreground"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
+        aria-modal="true"
         aria-label={t("downloader.dialogTitle")}
       >
         {/* Top Header Bar */}
@@ -309,6 +332,7 @@ export function OnlineSearchDialog({
           <div className="flex items-center gap-1.5 bg-muted/50 p-1 rounded-lg border border-border/40">
             <button
               type="button"
+              disabled={!copyMangaEnabled}
               onClick={() => {
                 setActiveSource("copymanga");
                 if (queryInput.trim()) {
@@ -316,10 +340,12 @@ export function OnlineSearchDialog({
                 }
               }}
               className={cn(
-                "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer",
-                activeSource === "copymanga"
-                  ? "bg-card text-foreground shadow-xs border border-border/60"
-                  : "text-muted-foreground hover:text-foreground"
+                "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors",
+                !copyMangaEnabled
+                  ? "text-muted-foreground/40 cursor-not-allowed"
+                  : activeSource === "copymanga"
+                  ? "bg-card text-foreground shadow-xs border border-border/60 cursor-pointer"
+                  : "text-muted-foreground hover:text-foreground cursor-pointer"
               )}
             >
               <Globe className="h-3.5 w-3.5 text-primary" />
@@ -327,6 +353,7 @@ export function OnlineSearchDialog({
             </button>
             <button
               type="button"
+              disabled={!rawMangaEnabled}
               onClick={() => {
                 setActiveSource("klz9");
                 if (queryInput.trim()) {
@@ -334,10 +361,12 @@ export function OnlineSearchDialog({
                 }
               }}
               className={cn(
-                "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer",
-                activeSource === "klz9"
-                  ? "bg-card text-foreground shadow-xs border border-border/60"
-                  : "text-muted-foreground hover:text-foreground"
+                "flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition-colors",
+                !rawMangaEnabled
+                  ? "text-muted-foreground/40 cursor-not-allowed"
+                  : activeSource === "klz9"
+                  ? "bg-card text-foreground shadow-xs border border-border/60 cursor-pointer"
+                  : "text-muted-foreground hover:text-foreground cursor-pointer"
               )}
             >
               <Download className="h-3.5 w-3.5 text-amber-500" />
@@ -351,6 +380,8 @@ export function OnlineSearchDialog({
             size="xs"
             onClick={onClose}
             className="h-7 w-7 p-0 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted/70"
+            aria-label={t("settings.close")}
+            title={t("settings.close")}
           >
             <X className="h-4 w-4" />
           </Button>
@@ -378,6 +409,7 @@ export function OnlineSearchDialog({
                 type="button"
                 onClick={() => setQueryInput("")}
                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                aria-label={t("library.clearSearch")}
               >
                 <X className="h-3 w-3" />
               </button>
@@ -451,14 +483,14 @@ export function OnlineSearchDialog({
                     >
                       {/* Cover Thumbnail */}
                       <div className="h-16 w-11 shrink-0 rounded-md bg-muted/80 overflow-hidden border border-border/40 flex items-center justify-center">
-                        {manga.coverURL ? (
+                        {manga.coverURL && !failedCoverIds.has(manga.id) ? (
                           <img
                             src={manga.coverURL}
                             alt={manga.title}
                             className="h-full w-full object-cover"
                             loading="lazy"
-                            onError={(e) => {
-                              (e.currentTarget as HTMLElement).style.display = "none";
+                            onError={() => {
+                              setFailedCoverIds((prev) => new Set(prev).add(manga.id));
                             }}
                           />
                         ) : (
@@ -506,7 +538,7 @@ export function OnlineSearchDialog({
             {!selectedManga ? (
               <div className="flex flex-col items-center justify-center h-full text-muted-foreground/50 text-xs gap-2">
                 <BookOpen className="h-8 w-8 stroke-1 text-muted-foreground/40" />
-                <span>{t("downloader.idleStatus")}</span>
+                <span>{t("downloader.selectMangaHint")}</span>
               </div>
             ) : (
               <>
@@ -605,7 +637,7 @@ export function OnlineSearchDialog({
                     </div>
                   ) : chapters.length === 0 ? (
                     <div className="flex items-center justify-center h-48 text-muted-foreground/60 text-xs">
-                      <span>{t("downloader.idleStatus")}</span>
+                      <span>{t("downloader.noChapters")}</span>
                     </div>
                   ) : (
                     <>
@@ -613,7 +645,10 @@ export function OnlineSearchDialog({
                         <div className="flex items-center gap-1.5 mb-3 overflow-x-auto pb-1">
                           <button
                             type="button"
-                            onClick={() => setActiveGroup("all")}
+                            onClick={() => {
+                              setActiveGroup("all");
+                              setVisibleChapterCount(200);
+                            }}
                             className={cn(
                               "px-2.5 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer border",
                               activeGroup === "all"
@@ -621,7 +656,7 @@ export function OnlineSearchDialog({
                                 : "bg-muted/40 hover:bg-muted text-muted-foreground border-border/50"
                             )}
                           >
-                            {t("downloader.allGroups") || "全部"} ({chapters.length})
+                            {t("downloader.allGroups")} ({chapters.length})
                           </button>
                           {availableGroups.map((grp) => {
                             const count = chapters.filter((c) => c.group === grp).length;
@@ -629,7 +664,10 @@ export function OnlineSearchDialog({
                               <button
                                 key={grp}
                                 type="button"
-                                onClick={() => setActiveGroup(grp)}
+                                onClick={() => {
+                                  setActiveGroup(grp);
+                                  setVisibleChapterCount(200);
+                                }}
                                 className={cn(
                                   "px-2.5 py-1 text-xs rounded-md font-medium transition-colors cursor-pointer border",
                                   activeGroup === grp

@@ -23,12 +23,14 @@ import { cn } from "@/lib/utils";
 export interface DownloadsTabProps {
   form: AppSettings;
   updateDownloader: (patch: Partial<NonNullable<AppSettings["downloader"]>>) => void;
+  onSyncSettings: (updated: AppSettings) => void;
   onOpenBatchLink?: () => void;
 }
 
 export function DownloadsTab({
   form,
   updateDownloader,
+  onSyncSettings,
   onOpenBatchLink,
 }: DownloadsTabProps) {
   const { t } = useTranslation();
@@ -37,26 +39,24 @@ export function DownloadsTab({
   const [showPassword, setShowPassword] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [loginStatusMessage, setLoginStatusMessage] = useState("");
+  const [customCDNsDraft, setCustomCDNsDraft] = useState<string | null>(null);
+  const [maxConcurrentDraft, setMaxConcurrentDraft] = useState<string | null>(null);
+  const [intervalDraft, setIntervalDraft] = useState<string | null>(null);
 
   const currentCDNsStr = Array.isArray(form.downloader?.copyMangaCustomCdns)
     ? form.downloader.copyMangaCustomCdns.join(", ")
     : "";
-  const [customCDNsInput, setCustomCDNsInput] = useState(currentCDNsStr);
-  const [prevCDNsStr, setPrevCDNsStr] = useState(currentCDNsStr);
-
-  if (currentCDNsStr !== prevCDNsStr) {
-    setPrevCDNsStr(currentCDNsStr);
-    setCustomCDNsInput(currentCDNsStr);
-  }
+  const displayedCDNs = customCDNsDraft ?? currentCDNsStr;
 
   const selectedTargetSourceId = form.downloader?.targetSourceId || form.librarySources?.[0]?.id;
   const selectedTargetSource = form.librarySources?.find((s) => s.id === selectedTargetSourceId);
   const targetSubPath = form.downloader?.downloadSubPath?.trim() ?? "";
+  const pathSep = selectedTargetSource?.path.includes("\\") ? "\\" : "/";
   const effectiveDownloadPath = selectedTargetSource
-    ? (targetSubPath
-        ? `${selectedTargetSource.path.replace(/[\\/]+$/, "")}/${targetSubPath.replace(/^[\\/]+/, "")}`
-        : selectedTargetSource.path)
-    : (form.downloader?.downloadDir || "");
+    ? targetSubPath
+      ? `${selectedTargetSource.path.replace(/[\\/]+$/, "")}${pathSep}${targetSubPath.replace(/^[\\/]+/, "")}`
+      : selectedTargetSource.path
+    : form.downloader?.downloadDir || "";
 
   const handleSelectDownloadDir = async () => {
     try {
@@ -77,13 +77,17 @@ export function DownloadsTab({
     setIsLoggingIn(true);
     setLoginStatusMessage("");
     try {
-      const res = await appAdapter.loginCopyManga(usernameInput, passwordInput);
+      const res = await appAdapter.loginCopyManga(usernameInput.trim(), passwordInput);
       if (res.success) {
         setUsernameInput("");
         setPasswordInput("");
+        const fresh = await appAdapter.getSettings();
+        onSyncSettings(fresh);
+      } else {
+        setLoginStatusMessage(res.message || t("settings.loginFailed"));
       }
-    } catch (err: any) {
-      setLoginStatusMessage(err?.message || t("settings.loginFailed"));
+    } catch (err: unknown) {
+      setLoginStatusMessage(err instanceof Error ? err.message : t("settings.loginFailed"));
     } finally {
       setIsLoggingIn(false);
     }
@@ -91,10 +95,14 @@ export function DownloadsTab({
 
   const handleLogout = async () => {
     setIsLoggingIn(true);
+    setLoginStatusMessage("");
     try {
       await appAdapter.logoutCopyManga();
-    } catch (err) {
+      const fresh = await appAdapter.getSettings();
+      onSyncSettings(fresh);
+    } catch (err: unknown) {
       console.error("Logout failed:", err);
+      setLoginStatusMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setIsLoggingIn(false);
     }
@@ -182,13 +190,15 @@ export function DownloadsTab({
                           type="button"
                           onClick={() => setShowPassword(!showPassword)}
                           className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                          aria-label={showPassword ? t("settings.hidePassword") : t("settings.showPassword")}
+                          title={showPassword ? t("settings.hidePassword") : t("settings.showPassword")}
                         >
                           {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                         </button>
                       </div>
                     </div>
                     <div className="flex items-center justify-between gap-2">
-                      <div className="text-[11px] text-muted-foreground truncate max-w-[190px]">
+                      <div className="text-[11px] text-danger truncate max-w-[190px]" title={loginStatusMessage}>
                         {loginStatusMessage}
                       </div>
                       <Button
@@ -229,17 +239,18 @@ export function DownloadsTab({
                 description={t("settings.copyMangaCustomCDNsHint")}
                 control={
                   <Input
-                    value={customCDNsInput}
+                    value={displayedCDNs}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setCustomCDNsInput(val);
+                      setCustomCDNsDraft(val);
                       const parsed = val.split(",").map((s) => s.trim()).filter(Boolean);
                       updateDownloader({
                         copyMangaCustomCdns: parsed,
                       });
                     }}
+                    onBlur={() => setCustomCDNsDraft(null)}
                     className="w-56 text-xs h-7"
-                    placeholder="e.g. cdn.example.com, cdn2.example.com"
+                    placeholder={t("settings.copyMangaCustomCDNsPlaceholder")}
                   />
                 }
               />
@@ -462,11 +473,23 @@ export function DownloadsTab({
               type="number"
               min={1}
               max={10}
-              value={form.downloader?.maxConcurrentDownloads ?? 3}
+              value={maxConcurrentDraft ?? String(form.downloader?.maxConcurrentDownloads ?? 3)}
               onChange={(e) => {
-                const val = parseInt(e.target.value, 10);
-                if (!isNaN(val) && val >= 1 && val <= 10) {
+                const raw = e.target.value;
+                setMaxConcurrentDraft(raw);
+                const val = parseInt(raw, 10);
+                if (!Number.isNaN(val) && val >= 1 && val <= 10) {
                   updateDownloader({ maxConcurrentDownloads: val });
+                }
+              }}
+              onBlur={() => {
+                if (maxConcurrentDraft !== null) {
+                  const val = parseInt(maxConcurrentDraft, 10);
+                  const clamped = Number.isNaN(val)
+                    ? form.downloader?.maxConcurrentDownloads ?? 3
+                    : Math.max(1, Math.min(10, val));
+                  updateDownloader({ maxConcurrentDownloads: clamped });
+                  setMaxConcurrentDraft(null);
                 }
               }}
               className="w-20 text-xs h-7 font-mono text-center"
@@ -481,11 +504,23 @@ export function DownloadsTab({
               type="number"
               min={0}
               max={60}
-              value={form.downloader?.chapterIntervalSec ?? 0}
+              value={intervalDraft ?? String(form.downloader?.chapterIntervalSec ?? 0)}
               onChange={(e) => {
-                const val = parseInt(e.target.value, 10);
-                if (!isNaN(val) && val >= 0 && val <= 60) {
+                const raw = e.target.value;
+                setIntervalDraft(raw);
+                const val = parseInt(raw, 10);
+                if (!Number.isNaN(val) && val >= 0 && val <= 60) {
                   updateDownloader({ chapterIntervalSec: val });
+                }
+              }}
+              onBlur={() => {
+                if (intervalDraft !== null) {
+                  const val = parseInt(intervalDraft, 10);
+                  const clamped = Number.isNaN(val)
+                    ? form.downloader?.chapterIntervalSec ?? 0
+                    : Math.max(0, Math.min(60, val));
+                  updateDownloader({ chapterIntervalSec: clamped });
+                  setIntervalDraft(null);
                 }
               }}
               className="w-20 text-xs h-7 font-mono text-center"

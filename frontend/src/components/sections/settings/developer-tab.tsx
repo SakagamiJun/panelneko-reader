@@ -1,11 +1,13 @@
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, ClipboardPaste, Copy, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { Check, ClipboardPaste, Copy, Eye, EyeOff, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { SettingGroup, SettingRow } from "@/components/ui/setting-row";
 import { appAdapter } from "@/lib/api";
 import { parseAccountsClipboardText } from "@/lib/account-parser";
+import { copyToClipboard, readFromClipboard } from "@/lib/runtime";
 import type { CopyMangaAccount, DevInfo } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 
@@ -13,6 +15,7 @@ export function DeveloperTab() {
   const { t } = useTranslation();
   const [devInfo, setDevInfo] = useState<DevInfo | null>(null);
   const [accounts, setAccounts] = useState<CopyMangaAccount[]>([]);
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [isLoading, setIsLoading] = useState(false);
   const [showAddForm, setShowAddForm] = useState(false);
   const [newUsername, setNewUsername] = useState("");
@@ -22,6 +25,8 @@ export function DeveloperTab() {
   const [actionError, setActionError] = useState("");
   const [actionNotice, setActionNotice] = useState("");
   const [hasCopied, setHasCopied] = useState(false);
+  const [revealedPasswords, setRevealedPasswords] = useState<Set<string>>(new Set());
+  const [accountToDelete, setAccountToDelete] = useState<string | null>(null);
 
   const copyTimeoutRef = useRef<number | null>(null);
   const noticeTimeoutRef = useRef<number | null>(null);
@@ -33,7 +38,7 @@ export function DeveloperTab() {
     };
   }, []);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
       const [info, accs] = await Promise.all([
@@ -42,42 +47,59 @@ export function DeveloperTab() {
       ]);
       setDevInfo(info);
       setAccounts(accs);
+      setNowSec(Math.floor(Date.now() / 1000));
     } catch (err) {
       console.error("Failed to load dev info:", err);
     } finally {
       setIsLoading(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    loadData();
-  }, []);
+    void loadData();
+  }, [loadData]);
+
+  const hasAnyInCooldown = accounts.some(
+    (acc) => Boolean(acc.limitedAt) && nowSec - (acc.limitedAt || 0) < 60
+  );
+
+  useEffect(() => {
+    if (!hasAnyInCooldown) return;
+    const interval = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 5000);
+    return () => window.clearInterval(interval);
+  }, [hasAnyInCooldown]);
 
   const handleAddAccount = async () => {
     if (!newUsername.trim()) return;
     setIsSubmitting(true);
     setActionError("");
     try {
-      await appAdapter.addCopyMangaAccount(newUsername, newPassword, newToken);
+      await appAdapter.addCopyMangaAccount(newUsername.trim(), newPassword, newToken.trim());
       setNewUsername("");
       setNewPassword("");
       setNewToken("");
       setShowAddForm(false);
       await loadData();
-    } catch (err: any) {
-      setActionError(err?.message || "Failed to add account");
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : t("settings.devAddAccountFailed"));
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleDeleteAccount = async (username: string) => {
+  const handleConfirmDeleteAccount = async () => {
+    if (!accountToDelete) return;
     setIsSubmitting(true);
+    setActionError("");
     try {
-      await appAdapter.deleteCopyMangaAccount(username);
+      await appAdapter.deleteCopyMangaAccount(accountToDelete);
+      setAccountToDelete(null);
       await loadData();
-    } catch (err) {
-      console.error("Delete failed:", err);
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : t("settings.devDeleteAccountFailed"));
+      setAccountToDelete(null);
     } finally {
       setIsSubmitting(false);
     }
@@ -92,15 +114,15 @@ export function DeveloperTab() {
         password: a.password || "",
         token: a.token || "",
       }));
-      await navigator.clipboard.writeText(JSON.stringify(exportData, null, 2));
+      await copyToClipboard(JSON.stringify(exportData, null, 2));
       setHasCopied(true);
       setActionNotice(t("settings.devCopiedToClipboard", { count: accounts.length }));
       if (copyTimeoutRef.current) window.clearTimeout(copyTimeoutRef.current);
       copyTimeoutRef.current = window.setTimeout(() => setHasCopied(false), 2000);
       if (noticeTimeoutRef.current) window.clearTimeout(noticeTimeoutRef.current);
       noticeTimeoutRef.current = window.setTimeout(() => setActionNotice(""), 4000);
-    } catch (err: any) {
-      setActionError(err?.message || "Failed to copy to clipboard");
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : t("settings.devCopyFailed"));
     }
   };
 
@@ -109,7 +131,7 @@ export function DeveloperTab() {
     setActionError("");
     setActionNotice("");
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await readFromClipboard();
       if (!text || !text.trim()) {
         setActionError(t("settings.devClipboardEmpty"));
         return;
@@ -130,17 +152,23 @@ export function DeveloperTab() {
       );
       if (noticeTimeoutRef.current) window.clearTimeout(noticeTimeoutRef.current);
       noticeTimeoutRef.current = window.setTimeout(() => setActionNotice(""), 5000);
-    } catch (err: any) {
-      setActionError(err?.message || "Failed to import from clipboard");
+    } catch (err: unknown) {
+      setActionError(err instanceof Error ? err.message : t("settings.devImportFailed"));
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const isAccountInCooldown = (acc: CopyMangaAccount) => {
-    if (!acc.limitedAt) return false;
-    const elapsed = Math.floor(Date.now() / 1000) - acc.limitedAt;
-    return elapsed < 60;
+  const toggleRevealPassword = (username: string) => {
+    setRevealedPasswords((prev) => {
+      const next = new Set(prev);
+      if (next.has(username)) {
+        next.delete(username);
+      } else {
+        next.add(username);
+      }
+      return next;
+    });
   };
 
   return (
@@ -153,7 +181,9 @@ export function DeveloperTab() {
           control={
             <div className="flex items-center gap-2">
               <span className="text-xs px-2 py-0.5 rounded border border-border/70 bg-muted/40 font-mono">
-                {devInfo?.keySource === "machine_id" ? t("settings.devKeySourceMachine") : t("settings.devKeySourceFallback")}
+                {devInfo?.keySource === "machine_id"
+                  ? t("settings.devKeySourceMachine")
+                  : t("settings.devKeySourceFallback")}
               </span>
             </div>
           }
@@ -192,9 +222,10 @@ export function DeveloperTab() {
                 variant="outline"
                 size="xs"
                 className="h-7 w-7 p-0 flex items-center justify-center cursor-pointer"
-                onClick={handleCopyAccounts}
+                onClick={() => void handleCopyAccounts()}
                 disabled={isLoading || isSubmitting}
                 title={t("settings.devCopyToClipboard")}
+                aria-label={t("settings.devCopyToClipboard")}
               >
                 {hasCopied ? (
                   <Check className="h-3.5 w-3.5 text-success" />
@@ -206,9 +237,10 @@ export function DeveloperTab() {
                 variant="outline"
                 size="xs"
                 className="h-7 w-7 p-0 flex items-center justify-center cursor-pointer"
-                onClick={handleImportAccounts}
+                onClick={() => void handleImportAccounts()}
                 disabled={isLoading || isSubmitting}
                 title={t("settings.devImportFromClipboard")}
+                aria-label={t("settings.devImportFromClipboard")}
               >
                 <ClipboardPaste className="h-3.5 w-3.5" />
               </Button>
@@ -216,9 +248,10 @@ export function DeveloperTab() {
                 variant="outline"
                 size="xs"
                 className="h-7 w-7 p-0 flex items-center justify-center cursor-pointer"
-                onClick={loadData}
+                onClick={() => void loadData()}
                 disabled={isLoading}
                 title={t("settings.refresh")}
+                aria-label={t("settings.refresh")}
               >
                 <RefreshCw className={cn("h-3.5 w-3.5", isLoading && "animate-spin")} />
               </Button>
@@ -228,6 +261,7 @@ export function DeveloperTab() {
                 className="h-7 w-7 p-0 flex items-center justify-center cursor-pointer"
                 onClick={() => setShowAddForm(!showAddForm)}
                 title={t("settings.devAddAccount")}
+                aria-label={t("settings.devAddAccount")}
               >
                 <Plus className="h-3.5 w-3.5" />
               </Button>
@@ -247,7 +281,9 @@ export function DeveloperTab() {
 
           {showAddForm && (
             <div className="p-3 bg-card border border-border/80 rounded-md space-y-2">
-              <div className="text-xs font-medium text-foreground">{t("settings.devAddAccountTitle")}</div>
+              <div className="text-xs font-medium text-foreground">
+                {t("settings.devAddAccountTitle")}
+              </div>
               <div className="grid grid-cols-3 gap-2">
                 <Input
                   value={newUsername}
@@ -269,7 +305,6 @@ export function DeveloperTab() {
                   className="text-xs h-7"
                 />
               </div>
-              {actionError && <div className="text-[11px] text-danger">{actionError}</div>}
               <div className="flex justify-end gap-2 pt-1">
                 <Button
                   variant="ghost"
@@ -282,7 +317,7 @@ export function DeveloperTab() {
                 <Button
                   size="sm"
                   className="h-6 text-xs px-2"
-                  onClick={handleAddAccount}
+                  onClick={() => void handleAddAccount()}
                   disabled={isSubmitting || !newUsername.trim()}
                 >
                   {t("settings.save")}
@@ -306,20 +341,52 @@ export function DeveloperTab() {
               </div>
             ) : (
               accounts.map((acc) => {
-                const inCooldown = isAccountInCooldown(acc);
+                const inCooldown = Boolean(acc.limitedAt) && nowSec - (acc.limitedAt || 0) < 60;
+                const isRevealed = revealedPasswords.has(acc.username);
                 return (
                   <div
                     key={acc.username}
                     className="grid grid-cols-12 px-3 py-2 text-xs items-center border-b border-border/30 last:border-b-0 hover:bg-muted/30 transition-colors gap-1.5"
                   >
-                    <div className="col-span-3 font-mono font-medium truncate select-all" title={acc.username}>
+                    <div
+                      className="col-span-3 font-mono font-medium truncate select-all"
+                      title={acc.username}
+                    >
                       {acc.username}
                     </div>
-                    <div className="col-span-3 font-mono text-foreground/90 truncate select-all" title={acc.password}>
-                      {acc.password || "—"}
+                    <div className="col-span-3 flex items-center gap-1 min-w-0">
+                      <span
+                        className={cn(
+                          "font-mono text-foreground/90 truncate flex-1",
+                          isRevealed && "select-all"
+                        )}
+                        title={isRevealed ? acc.password : undefined}
+                      >
+                        {acc.password ? (isRevealed ? acc.password : "••••••••") : "—"}
+                      </span>
+                      {acc.password && (
+                        <button
+                          type="button"
+                          onClick={() => toggleRevealPassword(acc.username)}
+                          className="p-0.5 text-muted-foreground hover:text-foreground shrink-0 cursor-pointer"
+                          aria-label={isRevealed ? t("settings.hidePassword") : t("settings.showPassword")}
+                          title={isRevealed ? t("settings.hidePassword") : t("settings.showPassword")}
+                        >
+                          {isRevealed ? (
+                            <EyeOff className="h-3 w-3" />
+                          ) : (
+                            <Eye className="h-3 w-3" />
+                          )}
+                        </button>
+                      )}
                     </div>
-                    <div className="col-span-3 font-mono text-muted-foreground truncate select-all" title={acc.token}>
-                      {acc.token ? `${acc.token.slice(0, 8)}...${acc.token.slice(-6)}` : "None"}
+                    <div
+                      className="col-span-3 font-mono text-muted-foreground truncate select-all"
+                      title={acc.token}
+                    >
+                      {acc.token
+                        ? `${acc.token.slice(0, 8)}...${acc.token.slice(-6)}`
+                        : t("settings.devTokenNone")}
                     </div>
                     <div className="col-span-2">
                       {inCooldown ? (
@@ -337,8 +404,9 @@ export function DeveloperTab() {
                         variant="ghost"
                         size="sm"
                         className="h-6 w-6 p-0 text-muted-foreground hover:text-danger cursor-pointer inline-flex items-center justify-center"
-                        onClick={() => handleDeleteAccount(acc.username)}
+                        onClick={() => setAccountToDelete(acc.username)}
                         disabled={isSubmitting}
+                        aria-label={t("settings.sourceRemove")}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -350,6 +418,22 @@ export function DeveloperTab() {
           </div>
         </div>
       </SettingGroup>
+
+      <ConfirmDialog
+        open={Boolean(accountToDelete)}
+        title={
+          accountToDelete
+            ? t("settings.devDeleteAccountConfirmTitle", { username: accountToDelete })
+            : ""
+        }
+        description={t("settings.devDeleteAccountConfirmDesc")}
+        confirmLabel={t("settings.sourceRemove")}
+        cancelLabel={t("settings.cancel")}
+        confirmVariant="danger"
+        loading={isSubmitting}
+        onConfirm={() => void handleConfirmDeleteAccount()}
+        onCancel={() => setAccountToDelete(null)}
+      />
     </div>
   );
 }

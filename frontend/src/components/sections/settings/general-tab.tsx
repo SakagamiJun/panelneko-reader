@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -22,12 +22,29 @@ export function GeneralTab({ form, updateField, updateFields }: GeneralTabProps)
   const [cacheSizeBytes, setCacheSizeBytes] = useState<number>(0);
   const [isClearingCache, setIsClearingCache] = useState(false);
   const [isCacheClearedRecently, setIsCacheClearedRecently] = useState(false);
+  const [cachePagesDraft, setCachePagesDraft] = useState<string | null>(null);
+  const cacheClearedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
+    return () => {
+      if (cacheClearedTimerRef.current !== null) {
+        window.clearTimeout(cacheClearedTimerRef.current);
+        cacheClearedTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
     void appAdapter
       .getThumbnailCacheSize()
-      .then((size) => setCacheSizeBytes(size))
+      .then((size) => {
+        if (!cancelled) setCacheSizeBytes(size);
+      })
       .catch((err) => console.error("Failed to get thumbnail cache size:", err));
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const handleClearCache = async () => {
@@ -36,7 +53,13 @@ export function GeneralTab({ form, updateField, updateFields }: GeneralTabProps)
       await appAdapter.clearThumbnailCache();
       setCacheSizeBytes(0);
       setIsCacheClearedRecently(true);
-      setTimeout(() => setIsCacheClearedRecently(false), 2000);
+      if (cacheClearedTimerRef.current !== null) {
+        window.clearTimeout(cacheClearedTimerRef.current);
+      }
+      cacheClearedTimerRef.current = window.setTimeout(() => {
+        cacheClearedTimerRef.current = null;
+        setIsCacheClearedRecently(false);
+      }, 2000);
     } catch (err) {
       console.error("Failed to clear thumbnail cache:", err);
     } finally {
@@ -127,11 +150,23 @@ export function GeneralTab({ form, updateField, updateFields }: GeneralTabProps)
               type="number"
               min={1}
               max={30}
-              value={form.readerScrollCachePages}
+              value={cachePagesDraft ?? String(form.readerScrollCachePages)}
               onChange={(e) => {
-                const val = Number(e.target.value);
-                if (val > 0) {
+                const raw = e.target.value;
+                setCachePagesDraft(raw);
+                const val = parseInt(raw, 10);
+                if (!Number.isNaN(val) && val >= 1 && val <= 30) {
                   updateField("readerScrollCachePages", val);
+                }
+              }}
+              onBlur={() => {
+                if (cachePagesDraft !== null) {
+                  const val = parseInt(cachePagesDraft, 10);
+                  const clamped = Number.isNaN(val)
+                    ? form.readerScrollCachePages
+                    : Math.max(1, Math.min(30, val));
+                  updateField("readerScrollCachePages", clamped);
+                  setCachePagesDraft(null);
                 }
               }}
             />

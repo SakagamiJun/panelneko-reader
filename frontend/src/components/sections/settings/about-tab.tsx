@@ -37,6 +37,18 @@ export function AboutTab({ form, updateField, version, commit, onDevModeUnlocked
     }
   };
 
+  const handleOpenURL = (url: string) => {
+    void appAdapter.openURL(url).catch((err) => {
+      console.warn("Failed to open external URL:", err);
+    });
+  };
+
+  const handleOpenLogDir = () => {
+    void appAdapter.openLogDirectory().catch((err) => {
+      console.warn("Failed to open log directory:", err);
+    });
+  };
+
   const handleCheckUpdate = async () => {
     setIsCheckingUpdate(true);
     setUpdateError(null);
@@ -106,7 +118,7 @@ export function AboutTab({ form, updateField, version, commit, onDevModeUnlocked
               type="button"
               size="xs"
               variant="outline"
-              onClick={() => appAdapter.openURL(APP_LINKS.REPO)}
+              onClick={() => handleOpenURL(APP_LINKS.REPO)}
               className="h-7 px-2.5 text-xs gap-1.5 cursor-pointer"
             >
               <ExternalLink className="h-3 w-3" />
@@ -124,7 +136,7 @@ export function AboutTab({ form, updateField, version, commit, onDevModeUnlocked
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => appAdapter.openURL(APP_LINKS.BUG_REPORT)}
+                onClick={() => handleOpenURL(APP_LINKS.BUG_REPORT)}
                 className="h-7 px-2.5 text-xs gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="h-3 w-3" />
@@ -134,7 +146,7 @@ export function AboutTab({ form, updateField, version, commit, onDevModeUnlocked
                 type="button"
                 size="xs"
                 variant="outline"
-                onClick={() => appAdapter.openURL(APP_LINKS.FEATURE_REQUEST)}
+                onClick={() => handleOpenURL(APP_LINKS.FEATURE_REQUEST)}
                 className="h-7 px-2.5 text-xs gap-1.5 cursor-pointer"
               >
                 <ExternalLink className="h-3 w-3" />
@@ -193,7 +205,7 @@ export function AboutTab({ form, updateField, version, commit, onDevModeUnlocked
                   type="button"
                   size="xs"
                   variant="outline"
-                  onClick={() => appAdapter.openURL(updateResult.releaseURL)}
+                  onClick={() => handleOpenURL(updateResult.releaseURL)}
                   className="h-7 px-2.5 text-xs gap-1.5 cursor-pointer text-primary border-primary/40 hover:bg-primary/10"
                 >
                   <ExternalLink className="h-3 w-3" />
@@ -246,7 +258,7 @@ export function AboutTab({ form, updateField, version, commit, onDevModeUnlocked
               type="button"
               size="xs"
               variant="outline"
-              onClick={() => void appAdapter.openLogDirectory()}
+              onClick={handleOpenLogDir}
               className="h-7 px-2.5 text-xs gap-1.5 cursor-pointer"
             >
               <FolderOpen className="h-3.5 w-3.5" />

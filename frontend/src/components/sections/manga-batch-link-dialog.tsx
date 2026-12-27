@@ -12,7 +12,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Folder,
-  Globe,
   Layers,
   Link2,
   Loader2,
@@ -20,7 +19,6 @@ import {
   Search,
   Sparkles,
   Square,
-  Trash2,
   Unlink,
   X,
 } from "lucide-react";
@@ -76,7 +74,7 @@ export function MangaBatchLinkDialog({
   const [isSourceMenuOpen, setIsSourceMenuOpen] = useState(false);
   const [openGroupMenuMangaId, setOpenGroupMenuMangaId] = useState<string | null>(null);
   const [groupsCache, setGroupsCache] = useState<Map<string, string[]>>(new Map());
-  const [loadingGroupsId, setLoadingGroupsId] = useState<string | null>(null);
+  const [loadingGroupsKey, setLoadingGroupsKey] = useState<string | null>(null);
 
   // Step 2 review state
   const [previewItems, setPreviewItems] = useState<MangaLinkPreviewItem[]>([]);
@@ -90,25 +88,30 @@ export function MangaBatchLinkDialog({
   const sourceMenuRef = useRef<HTMLDivElement>(null);
   const cancelledRef = useRef(false);
 
+  const makeGroupCacheKey = (source: string, comicId: string) => `${source}:${comicId}`;
+
   const fetchGroupsForComic = useCallback(
-    async (comicId: string) => {
-      if (!comicId || groupsCache.has(comicId)) return;
-      setLoadingGroupsId(comicId);
+    async (source: string, comicId: string) => {
+      if (!comicId) return;
+      const cacheKey = makeGroupCacheKey(source, comicId);
+      if (groupsCache.has(cacheKey)) return;
+      setLoadingGroupsKey(cacheKey);
       try {
-        const realGroups = await appAdapter.getOnlineMangaGroups(activeSource, comicId);
-        setGroupsCache((prev) => new Map(prev).set(comicId, realGroups));
+        const realGroups = await appAdapter.getOnlineMangaGroups(source, comicId);
+        setGroupsCache((prev) => new Map(prev).set(cacheKey, realGroups));
       } catch (err) {
-        console.error("Failed to fetch online groups for comic:", comicId, err);
+        console.error("Failed to fetch online groups for comic:", cacheKey, err);
       } finally {
-        setLoadingGroupsId(null);
+        setLoadingGroupsKey((prev) => (prev === cacheKey ? null : prev));
       }
     },
-    [activeSource, groupsCache]
+    [groupsCache]
   );
 
   const getOptionsForComic = useCallback(
-    (onlineComicId?: string, currentGroup?: string) => {
-      const real = (onlineComicId ? groupsCache.get(onlineComicId) : null) ?? [];
+    (source?: string, onlineComicId?: string, currentGroup?: string) => {
+      const cacheKey = source && onlineComicId ? makeGroupCacheKey(source, onlineComicId) : "";
+      const real = (cacheKey ? groupsCache.get(cacheKey) : null) ?? [];
       const opts: { value: string; label: string }[] = [
         { value: "", label: t("batchLink.groupAuto") },
       ];
@@ -123,13 +126,13 @@ export function MangaBatchLinkDialog({
     [groupsCache, t]
   );
 
-  const handleOpenGroupMenu = (mangaId: string, onlineComicId?: string) => {
+  const handleOpenGroupMenu = (mangaId: string, source?: string, onlineComicId?: string) => {
     if (openGroupMenuMangaId === mangaId) {
       setOpenGroupMenuMangaId(null);
     } else {
       setOpenGroupMenuMangaId(mangaId);
-      if (onlineComicId) {
-        void fetchGroupsForComic(onlineComicId);
+      if (source && onlineComicId) {
+        void fetchGroupsForComic(source, onlineComicId);
       }
     }
   };
@@ -178,6 +181,8 @@ export function MangaBatchLinkDialog({
       setIsCheckingQueue(false);
       setReviewSelectedIds(new Set());
       setBaselineChoices(new Map());
+      setVisibleMangaCount(100);
+      setVisibleReviewCount(100);
     }
   }, [open, loadLinks]);
 
@@ -242,14 +247,6 @@ export function MangaBatchLinkDialog({
       return true;
     });
   }, [nonCollectionMangas, linksMap, linkFilter, sourceFilter, filterQuery]);
-
-  useEffect(() => {
-    setVisibleMangaCount(100);
-  }, [filterQuery, linkFilter, sourceFilter, nonCollectionMangas.length]);
-
-  useEffect(() => {
-    setVisibleReviewCount(100);
-  }, [currentStep, previewItems.length]);
 
   const visibleMangas = displayedMangas.slice(0, visibleMangaCount);
   const visiblePreviewItems = previewItems.slice(0, visibleReviewCount);
@@ -330,14 +327,14 @@ export function MangaBatchLinkDialog({
     }
   };
 
-  // Helper to construct a single preview input
+  // Helper to construct a single preview input (always uses the match's own source, never the current toolbar toggle)
   const getPreviewInput = useCallback(
     (mangaId: string): MangaLinkPreviewInput | null => {
       const match = selectedMatch.get(mangaId);
       if (!match) return null;
       return {
         mangaId,
-        onlineSource: activeSource,
+        onlineSource: match.source || activeSource,
         onlineComicId: match.id,
         targetGroup: mangaGroups.get(mangaId) || "",
         followPolicy: batchPolicy,
@@ -360,6 +357,8 @@ export function MangaBatchLinkDialog({
     if (itemsToPreview.length === 0) return;
 
     setCurrentStep("review");
+    setVisibleReviewCount(100);
+    setBaselineChoices(new Map());
 
     // Initialize items with placeholder info
     const initialItems: MangaLinkPreviewItem[] = itemsToPreview.map((item) => ({
@@ -516,7 +515,7 @@ export function MangaBatchLinkDialog({
 
         await appAdapter.linkMangaOnline({
           mangaId: item.mangaId,
-          onlineSource: activeSource,
+          onlineSource: match.source || activeSource,
           onlineComicId: match.id,
           onlineTitle: match.title,
           autoFollow: true,
@@ -592,12 +591,20 @@ export function MangaBatchLinkDialog({
     });
   };
 
+  const selectableReviewItems = useMemo(
+    () =>
+      previewItems.filter(
+        (p) => !p.errorMessage && checkingStatusMap.get(p.mangaId) === "done"
+      ),
+    [previewItems, checkingStatusMap]
+  );
+
   const handleToggleSelectAllReview = () => {
-    const validItems = previewItems.filter((p) => !p.errorMessage);
-    if (reviewSelectedIds.size === validItems.length) {
+    if (selectableReviewItems.length === 0) return;
+    if (reviewSelectedIds.size === selectableReviewItems.length) {
       setReviewSelectedIds(new Set());
     } else {
-      setReviewSelectedIds(new Set(validItems.map((p) => p.mangaId)));
+      setReviewSelectedIds(new Set(selectableReviewItems.map((p) => p.mangaId)));
     }
   };
 
@@ -652,7 +659,13 @@ export function MangaBatchLinkDialog({
   };
 
   const handleSelectAll = () => {
-    setSelectedIds(new Set(displayedMangas.map((m) => m.id)));
+    setSelectedIds(
+      new Set(
+        displayedMangas
+          .filter((m) => linksMap.has(m.id) || selectedMatch.has(m.id))
+          .map((m) => m.id)
+      )
+    );
   };
 
   const handleDeselectAll = () => {
@@ -679,13 +692,14 @@ export function MangaBatchLinkDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md animate-in fade-in duration-150 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md p-4"
       onClick={onClose}
     >
       <div
-        className="relative flex flex-col w-[1000px] max-w-[96vw] h-[680px] max-h-[92vh] rounded-2xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none animate-in zoom-in-95 duration-150 text-foreground"
+        className="relative flex flex-col w-[1000px] max-w-[96vw] h-[680px] max-h-[92vh] rounded-2xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none text-foreground"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
+        aria-modal="true"
         aria-label={t("batchLink.dialogTitle")}
       >
         {/* Top Header */}
@@ -747,6 +761,8 @@ export function MangaBatchLinkDialog({
             size="xs"
             onClick={onClose}
             className="h-7 w-7 p-0 text-muted-foreground hover:text-foreground cursor-pointer rounded-lg"
+            aria-label={t("settings.close")}
+            title={t("settings.close")}
           >
             <X className="h-4 w-4" />
           </Button>
@@ -762,7 +778,10 @@ export function MangaBatchLinkDialog({
                     <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
                     <Input
                       value={filterQuery}
-                      onChange={(e) => setFilterQuery(e.target.value)}
+                      onChange={(e) => {
+                        setFilterQuery(e.target.value);
+                        setVisibleMangaCount(100);
+                      }}
                       placeholder={t("batchLink.filterPlaceholder")}
                       className="pl-8 h-8 text-xs bg-background/80"
                     />
@@ -771,7 +790,10 @@ export function MangaBatchLinkDialog({
                   {/* Status Filter: All / Unlinked / Linked */}
                   <SegmentedControl
                     value={linkFilter}
-                    onChange={(val) => setLinkFilter(val as "all" | "unlinked" | "linked")}
+                    onChange={(val) => {
+                      setLinkFilter(val as "all" | "unlinked" | "linked");
+                      setVisibleMangaCount(100);
+                    }}
                     options={[
                       { value: "all", label: t("batchLink.filterAll") },
                       { value: "unlinked", label: t("batchLink.filterUnlinked") },
@@ -807,7 +829,7 @@ export function MangaBatchLinkDialog({
 
                       {isSourceMenuOpen && (
                         <div
-                          className="absolute left-0 top-full mt-1.5 w-56 rounded-xl border border-border/80 bg-card/95 backdrop-blur-md shadow-xl p-1 z-50 animate-in fade-in-0 zoom-in-95 origin-top-left"
+                          className="absolute left-0 top-full mt-1.5 w-56 rounded-xl border border-border/80 bg-card/95 backdrop-blur-md shadow-xl p-1 z-50 origin-top-left"
                           role="menu"
                         >
                           <button
@@ -815,6 +837,7 @@ export function MangaBatchLinkDialog({
                             role="menuitem"
                             onClick={() => {
                               setSourceFilter("all");
+                              setVisibleMangaCount(100);
                               setIsSourceMenuOpen(false);
                             }}
                             className={cn(
@@ -842,6 +865,7 @@ export function MangaBatchLinkDialog({
                                 role="menuitem"
                                 onClick={() => {
                                   setSourceFilter(s.id);
+                                  setVisibleMangaCount(100);
                                   setIsSourceMenuOpen(false);
                                 }}
                                 className={cn(
@@ -869,8 +893,8 @@ export function MangaBatchLinkDialog({
                     value={activeSource}
                     onChange={(val) => setActiveSource(val as "copymanga" | "klz9")}
                     options={[
-                      { value: "copymanga", label: "CopyManga" },
-                      { value: "klz9", label: "RawManga" },
+                      { value: "copymanga", label: t("downloader.sourceCopyManga") },
+                      { value: "klz9", label: t("downloader.sourceRawManga") },
                     ]}
                   />
                 </div>
@@ -956,7 +980,7 @@ export function MangaBatchLinkDialog({
                     >
                       {/* Left: Checkbox + Thumbnail + Local Info */}
                       <div className="flex items-center gap-3 min-w-0 flex-1">
-                        {!isLinked && picked && (
+                        {(isLinked || Boolean(picked)) && (
                           <button
                             type="button"
                             onClick={() => handleToggleSelect(manga.id)}
@@ -1015,7 +1039,13 @@ export function MangaBatchLinkDialog({
                             <div className="relative shrink-0" data-group-menu>
                               <button
                                 type="button"
-                                onClick={() => handleOpenGroupMenu(manga.id, link?.onlineComicId)}
+                                onClick={() =>
+                                  handleOpenGroupMenu(
+                                    manga.id,
+                                    link?.onlineSource,
+                                    link?.onlineComicId
+                                  )
+                                }
                                 className="h-6 px-2 rounded-md border border-border/70 bg-muted/40 hover:bg-muted/70 text-[11px] font-medium text-foreground flex items-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
                                 title={t("batchLink.targetGroup")}
                               >
@@ -1032,41 +1062,48 @@ export function MangaBatchLinkDialog({
                               </button>
 
                               {openGroupMenuMangaId === manga.id && (
-                                <div
-                                  className="absolute right-0 top-full mt-1 w-36 rounded-xl border border-border/80 bg-card/95 backdrop-blur-md shadow-xl p-1 z-50 animate-in fade-in-0 zoom-in-95 origin-top-right text-foreground"
-                                  role="menu"
-                                >
-                                  <div className="px-2 py-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
-                                    {t("batchLink.targetGroup")}
-                                  </div>
-                                  {loadingGroupsId === link?.onlineComicId && !groupsCache.has(link?.onlineComicId || "") ? (
-                                    <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
-                                      <Loader2 className="h-3 w-3 animate-spin text-primary" />
-                                      <span>{t("batchLink.loadingGroups")}</span>
+                                (() => {
+                                  const linkedSource = link?.onlineSource || activeSource;
+                                  const linkedComicId = link?.onlineComicId || "";
+                                  const linkedCacheKey = makeGroupCacheKey(linkedSource, linkedComicId);
+                                  return (
+                                    <div
+                                      className="absolute right-0 top-full mt-1 w-36 rounded-xl border border-border/80 bg-card/95 backdrop-blur-md shadow-xl p-1 z-50 origin-top-right text-foreground"
+                                      role="menu"
+                                    >
+                                      <div className="px-2 py-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+                                        {t("batchLink.targetGroup")}
+                                      </div>
+                                      {loadingGroupsKey === linkedCacheKey && !groupsCache.has(linkedCacheKey) ? (
+                                        <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
+                                          <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                                          <span>{t("batchLink.loadingGroups")}</span>
+                                        </div>
+                                      ) : (
+                                        getOptionsForComic(linkedSource, linkedComicId, link?.targetGroup).map((opt) => {
+                                          const isCurrent = (link?.targetGroup || "") === opt.value;
+                                          return (
+                                            <button
+                                              key={opt.value}
+                                              type="button"
+                                              role="menuitem"
+                                              onClick={() => void handleUpdateGroup(manga.id, opt.value)}
+                                              className={cn(
+                                                "w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer text-left",
+                                                isCurrent
+                                                  ? "bg-primary/10 text-primary font-medium"
+                                                  : "text-foreground hover:bg-muted/60"
+                                              )}
+                                            >
+                                              <span>{opt.label}</span>
+                                              {isCurrent && <Check className="h-3 w-3 shrink-0 text-primary ml-2" />}
+                                            </button>
+                                          );
+                                        })
+                                      )}
                                     </div>
-                                  ) : (
-                                    getOptionsForComic(link?.onlineComicId, link?.targetGroup).map((opt) => {
-                                      const isCurrent = (link?.targetGroup || "") === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          role="menuitem"
-                                          onClick={() => void handleUpdateGroup(manga.id, opt.value)}
-                                          className={cn(
-                                            "w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer text-left",
-                                            isCurrent
-                                              ? "bg-primary/10 text-primary font-medium"
-                                              : "text-foreground hover:bg-muted/60"
-                                          )}
-                                        >
-                                          <span>{opt.label}</span>
-                                          {isCurrent && <Check className="h-3 w-3 shrink-0 text-primary ml-2" />}
-                                        </button>
-                                      );
-                                    })
-                                  )}
-                                </div>
+                                  );
+                                })()
                               )}
                             </div>
                           </div>
@@ -1088,11 +1125,14 @@ export function MangaBatchLinkDialog({
                               className="h-7 px-2 rounded-md border border-border/70 bg-card text-[11px] font-medium text-foreground focus:outline-none focus:ring-1 focus:ring-primary/40 truncate max-w-[170px] cursor-pointer"
                             >
                               {candidates.map((c) => (
-                                <option key={c.id} value={c.id} className="bg-popover text-popover-foreground">
+                                <option key={c.id} value={c.id} className="bg-card text-foreground">
                                   {c.title}
                                 </option>
                               ))}
                             </select>
+                            <Badge tone="default" className="text-[9px] font-mono shrink-0 uppercase">
+                              {picked.source}
+                            </Badge>
                             <Badge tone="default" className="text-[9px] font-mono shrink-0">
                               {picked.status === "completed" ? t("downloader.statusFinished") : t("downloader.statusOngoing")}
                             </Badge>
@@ -1100,7 +1140,13 @@ export function MangaBatchLinkDialog({
                             <div className="relative shrink-0" data-group-menu>
                               <button
                                 type="button"
-                                onClick={() => handleOpenGroupMenu(manga.id, picked.id)}
+                                onClick={() =>
+                                  handleOpenGroupMenu(
+                                    manga.id,
+                                    picked.source || activeSource,
+                                    picked.id
+                                  )
+                                }
                                 className="h-6 px-2 rounded-md border border-border/70 bg-muted/40 hover:bg-muted/70 text-[11px] font-medium text-foreground flex items-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
                                 title={t("batchLink.targetGroup")}
                               >
@@ -1117,45 +1163,51 @@ export function MangaBatchLinkDialog({
                               </button>
 
                               {openGroupMenuMangaId === manga.id && (
-                                <div
-                                  className="absolute right-0 top-full mt-1 w-36 rounded-xl border border-border/80 bg-card/95 backdrop-blur-md shadow-xl p-1 z-50 animate-in fade-in-0 zoom-in-95 origin-top-right text-foreground"
-                                  role="menu"
-                                >
-                                  <div className="px-2 py-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
-                                    {t("batchLink.targetGroup")}
-                                  </div>
-                                  {loadingGroupsId === picked.id && !groupsCache.has(picked.id) ? (
-                                    <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
-                                      <Loader2 className="h-3 w-3 animate-spin text-primary" />
-                                      <span>{t("batchLink.loadingGroups")}</span>
+                                (() => {
+                                  const candidateSource = picked.source || activeSource;
+                                  const candidateCacheKey = makeGroupCacheKey(candidateSource, picked.id);
+                                  return (
+                                    <div
+                                      className="absolute right-0 top-full mt-1 w-36 rounded-xl border border-border/80 bg-card/95 backdrop-blur-md shadow-xl p-1 z-50 origin-top-right text-foreground"
+                                      role="menu"
+                                    >
+                                      <div className="px-2 py-1 text-[10px] font-semibold text-muted-foreground uppercase tracking-wider">
+                                        {t("batchLink.targetGroup")}
+                                      </div>
+                                      {loadingGroupsKey === candidateCacheKey && !groupsCache.has(candidateCacheKey) ? (
+                                        <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs text-muted-foreground">
+                                          <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                                          <span>{t("batchLink.loadingGroups")}</span>
+                                        </div>
+                                      ) : (
+                                        getOptionsForComic(candidateSource, picked.id, mangaGroups.get(manga.id)).map((opt) => {
+                                          const current = mangaGroups.get(manga.id) || "";
+                                          const isCurrent = current === opt.value;
+                                          return (
+                                            <button
+                                              key={opt.value}
+                                              type="button"
+                                              role="menuitem"
+                                              onClick={() => {
+                                                setMangaGroups((prev) => new Map(prev).set(manga.id, opt.value));
+                                                setOpenGroupMenuMangaId(null);
+                                              }}
+                                              className={cn(
+                                                "w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer text-left",
+                                                isCurrent
+                                                  ? "bg-primary/10 text-primary font-medium"
+                                                  : "text-foreground hover:bg-muted/60"
+                                              )}
+                                            >
+                                              <span>{opt.label}</span>
+                                              {isCurrent && <Check className="h-3 w-3 shrink-0 text-primary ml-2" />}
+                                            </button>
+                                          );
+                                        })
+                                      )}
                                     </div>
-                                  ) : (
-                                    getOptionsForComic(picked.id, mangaGroups.get(manga.id)).map((opt) => {
-                                      const current = mangaGroups.get(manga.id) || "";
-                                      const isCurrent = current === opt.value;
-                                      return (
-                                        <button
-                                          key={opt.value}
-                                          type="button"
-                                          role="menuitem"
-                                          onClick={() => {
-                                            setMangaGroups((prev) => new Map(prev).set(manga.id, opt.value));
-                                            setOpenGroupMenuMangaId(null);
-                                          }}
-                                          className={cn(
-                                            "w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-xs transition-colors cursor-pointer text-left",
-                                            isCurrent
-                                              ? "bg-primary/10 text-primary font-medium"
-                                              : "text-foreground hover:bg-muted/60"
-                                          )}
-                                        >
-                                          <span>{opt.label}</span>
-                                          {isCurrent && <Check className="h-3 w-3 shrink-0 text-primary ml-2" />}
-                                        </button>
-                                      );
-                                    })
-                                  )}
-                                </div>
+                                  );
+                                })()
                               )}
                             </div>
                           </div>
@@ -1284,7 +1336,7 @@ export function MangaBatchLinkDialog({
                   className="h-8 px-4 text-xs gap-1.5 cursor-pointer font-semibold shadow-xs"
                 >
                   <ArrowRight className="h-3.5 w-3.5" />
-                  <span>{t("batchLink.nextToReview", { count: selectedLinkableCount || selectedIds.size })}</span>
+                  <span>{t("batchLink.nextToReview", { count: selectedLinkableCount })}</span>
                 </Button>
               </div>
             </div>
@@ -1353,11 +1405,12 @@ export function MangaBatchLinkDialog({
                     <div className="col-span-4 flex items-center gap-2">
                       <button
                         type="button"
+                        disabled={selectableReviewItems.length === 0}
                         onClick={handleToggleSelectAllReview}
-                        className="cursor-pointer text-muted-foreground hover:text-foreground"
+                        className="cursor-pointer text-muted-foreground hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed"
                       >
-                        {reviewSelectedIds.size === previewItems.filter((p) => !p.errorMessage).length &&
-                        previewItems.length > 0 ? (
+                        {selectableReviewItems.length > 0 &&
+                        reviewSelectedIds.size === selectableReviewItems.length ? (
                           <CheckSquare className="h-3.5 w-3.5 text-primary" />
                         ) : (
                           <Square className="h-3.5 w-3.5" />
@@ -1473,7 +1526,9 @@ export function MangaBatchLinkDialog({
                                 {item.localLatestTitle}
                               </span>
                               <span className="text-[10px] font-mono text-muted-foreground/70">
-                                {item.localLatestNumber >= 0 ? `Ch. ${item.localLatestNumber}` : "-"}
+                                {item.localLatestNumber >= 0
+                                  ? t("batchLink.chapterNumber", { num: item.localLatestNumber })
+                                  : "-"}
                               </span>
                             </>
                           ) : (
@@ -1498,7 +1553,9 @@ export function MangaBatchLinkDialog({
                                 {item.onlineLatestTitle}
                               </span>
                               <span className="text-[10px] font-mono text-muted-foreground/70">
-                                {item.onlineLatestNumber >= 0 ? `Ch. ${item.onlineLatestNumber}` : "-"}
+                                {item.onlineLatestNumber >= 0
+                                  ? t("batchLink.chapterNumber", { num: item.onlineLatestNumber })
+                                  : "-"}
                               </span>
                             </>
                           ) : (

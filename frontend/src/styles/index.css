@@ -103,3 +103,12 @@ body {
   --wails-draggable: no-drag;
   --wails-non-client-region: none;
 }
+
+@keyframes floating-card-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}

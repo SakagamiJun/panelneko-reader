@@ -26,6 +26,44 @@ export function SegmentedControl<T extends string = string>({
   disabled = false,
 }: SegmentedControlProps<T>) {
   const isSm = size === "sm";
+  const buttonRefs = React.useRef<Array<HTMLButtonElement | null>>([]);
+
+  const enabledIndices = options
+    .map((opt, idx) => (disabled || opt.disabled ? -1 : idx))
+    .filter((idx) => idx >= 0);
+
+  const selectedIndex = options.findIndex((opt) => opt.value === value);
+  const focusableIndex =
+    selectedIndex >= 0 && enabledIndices.includes(selectedIndex)
+      ? selectedIndex
+      : enabledIndices[0] ?? -1;
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, currentIdx: number) => {
+    if (enabledIndices.length <= 1) return;
+
+    const currentPos = enabledIndices.indexOf(currentIdx);
+    if (currentPos < 0) return;
+
+    let targetPos: number | null = null;
+    if (event.key === "ArrowRight" || event.key === "ArrowDown") {
+      targetPos = (currentPos + 1) % enabledIndices.length;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
+      targetPos = (currentPos - 1 + enabledIndices.length) % enabledIndices.length;
+    } else if (event.key === "Home") {
+      targetPos = 0;
+    } else if (event.key === "End") {
+      targetPos = enabledIndices.length - 1;
+    }
+
+    if (targetPos === null) return;
+    event.preventDefault();
+    const targetIdx = enabledIndices[targetPos];
+    const targetOpt = options[targetIdx];
+    buttonRefs.current[targetIdx]?.focus();
+    if (targetOpt && targetOpt.value !== value) {
+      onChange(targetOpt.value);
+    }
+  };
 
   return (
     <div
@@ -36,24 +74,29 @@ export function SegmentedControl<T extends string = string>({
         className
       )}
     >
-      {options.map((opt) => {
+      {options.map((opt, idx) => {
         const isSelected = opt.value === value;
         const isOptionDisabled = disabled || opt.disabled;
 
         return (
           <button
             key={opt.value}
+            ref={(el) => {
+              buttonRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={isSelected}
+            tabIndex={idx === focusableIndex ? 0 : -1}
             disabled={isOptionDisabled}
+            onKeyDown={(e) => handleKeyDown(e, idx)}
             onClick={() => {
               if (!isOptionDisabled && opt.value !== value) {
                 onChange(opt.value);
               }
             }}
             className={cn(
-              "relative flex items-center justify-center gap-1.5 rounded-md font-medium transition-all duration-150 outline-none",
+              "relative flex items-center justify-center gap-1.5 rounded-md font-medium transition-all duration-150 outline-none focus-visible:ring-2 focus-visible:ring-primary/40",
               isSm ? "h-6 px-2 text-[11px]" : "h-7 px-2.5 text-xs",
               isSelected
                 ? "bg-card text-foreground shadow-[0_1px_3px_rgba(0,0,0,0.1)] font-semibold border border-border/50"

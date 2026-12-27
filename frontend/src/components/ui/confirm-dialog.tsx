@@ -1,7 +1,7 @@
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, type ButtonVariant } from "@/components/ui/button";
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -9,7 +9,7 @@ export interface ConfirmDialogProps {
   description: string;
   confirmLabel?: string;
   cancelLabel?: string;
-  confirmVariant?: "primary" | "outline" | "ghost" | "subtle";
+  confirmVariant?: ButtonVariant;
   loading?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
@@ -33,14 +33,24 @@ export function ConfirmDialog({
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        onCancel();
+        e.stopPropagation();
+        if (!loading) {
+          onCancel();
+        }
       } else if (e.key === "Enter" && !loading) {
+        if (
+          e.target instanceof HTMLButtonElement ||
+          e.target instanceof HTMLInputElement ||
+          e.target instanceof HTMLTextAreaElement
+        ) {
+          return;
+        }
         e.preventDefault();
         onConfirm();
       }
     };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    window.addEventListener("keydown", handleKeyDown, true);
+    return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [open, loading, onConfirm, onCancel]);
 
   if (!open) return null;
@@ -49,11 +59,16 @@ export function ConfirmDialog({
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4 animate-in fade-in-50 duration-150 select-none"
-      onClick={onCancel}
+      aria-label={title}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs p-4 select-none"
+      onClick={() => {
+        if (!loading) {
+          onCancel();
+        }
+      }}
     >
       <div
-        className="w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-2xl animate-in zoom-in-95 duration-150"
+        className="w-full max-w-sm rounded-xl border border-border bg-card p-5 shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="text-sm font-semibold tracking-tight text-foreground leading-snug">

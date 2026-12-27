@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   BookOpen,
@@ -14,7 +15,6 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
-import { appAdapter } from "@/lib/api";
 import type { AppSettings } from "@/lib/contracts";
 import { cn } from "@/lib/utils";
 import { GeneralTab } from "./settings/general-tab";
@@ -49,6 +49,7 @@ export function SettingsDialog({
   onOpenBatchLink,
 }: SettingsDialogProps) {
   const { t } = useTranslation();
+  const queryClient = useQueryClient();
   const [activeTab, setActiveTab] = useState<SettingsTab>(defaultTab);
   const [form, setForm] = useState<AppSettings>(settings);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
@@ -114,6 +115,22 @@ export function SettingsDialog({
   };
   flushSaveRef.current = flushSave;
 
+  // Synchronize settings already persisted by dedicated backend RPCs (e.g. Sources / Login)
+  // without firing a redundant UpdateSettings call or letting stale debounced saves overwrite them.
+  const syncExternalSettings = useCallback(
+    (updated: AppSettings) => {
+      if (debounceTimerRef.current) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingSaveRef.current = null;
+      formRef.current = updated;
+      setForm(updated);
+      queryClient.setQueryData(["settings"], updated);
+    },
+    [queryClient]
+  );
+
   useEffect(() => {
     return () => {
       if (debounceTimerRef.current) {
@@ -129,19 +146,20 @@ export function SettingsDialog({
     };
   }, []);
 
-  // Escape key handler
+  // Bubble-phase Escape handler so nested ConfirmDialogs, inline inputs, or shortcut recording handle Escape first
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        void flushSaveRef.current();
-        onClose(formRef.current);
+      if (e.key !== "Escape" || e.defaultPrevented) {
+        return;
       }
+      e.preventDefault();
+      e.stopPropagation();
+      void flushSaveRef.current();
+      onClose(formRef.current);
     };
-    window.addEventListener("keydown", handleKeyDown, true);
-    return () => window.removeEventListener("keydown", handleKeyDown, true);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
   }, [open, onClose]);
 
   if (!open) return null;
@@ -198,11 +216,14 @@ export function SettingsDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-md animate-in fade-in duration-150 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-md p-4"
       onClick={handleClose}
     >
       <div
-        className="relative flex flex-col w-[780px] max-w-[94vw] h-[560px] max-h-[88vh] rounded-2xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none animate-in zoom-in-95 duration-150"
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("settings.title")}
+        className="relative flex flex-col w-[780px] max-w-[94vw] h-[560px] max-h-[88vh] rounded-2xl border border-border/80 bg-card/95 backdrop-blur-2xl shadow-2xl overflow-hidden select-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Header Bar */}
@@ -251,6 +272,7 @@ export function SettingsDialog({
                 onClick={handleClose}
                 className="h-7 w-7 p-0 rounded-lg text-muted-foreground hover:text-foreground"
                 title={t("settings.close")}
+                aria-label={t("settings.close")}
               >
                 <X className="h-4 w-4" />
               </Button>
@@ -304,9 +326,7 @@ export function SettingsDialog({
             {activeTab === "sources" && (
               <SourcesTab
                 form={form}
-                updateField={updateField}
-                onUpdateForm={setForm}
-                onSave={onSave}
+                onSyncSettings={syncExternalSettings}
               />
             )}
 
@@ -314,6 +334,7 @@ export function SettingsDialog({
               <DownloadsTab
                 form={form}
                 updateDownloader={updateDownloader}
+                onSyncSettings={syncExternalSettings}
                 onOpenBatchLink={onOpenBatchLink}
               />
             )}
