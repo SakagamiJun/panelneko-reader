@@ -27,13 +27,13 @@ func writeTestRarArchive(t *testing.T, archivePath string) {
 
 func TestCBRArchiveFormatSupport(t *testing.T) {
 	// Verify format extensions recognition
-	if !isSupportedArchivePath("test.cbr") {
+	if !IsSupportedArchivePath("test.cbr") {
 		t.Errorf("expected test.cbr to be supported archive")
 	}
-	if !isSupportedArchivePath("test.rar") {
+	if !IsSupportedArchivePath("test.rar") {
 		t.Errorf("expected test.rar to be supported archive")
 	}
-	if !isSupportedArchivePath("TEST.CBR") {
+	if !IsSupportedArchivePath("TEST.CBR") {
 		t.Errorf("expected TEST.CBR to be supported archive (case insensitive)")
 	}
 

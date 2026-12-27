@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"errors"
 	"io"
+	"math"
 	"path"
 	"path/filepath"
 	"strings"
@@ -30,11 +31,10 @@ type zipFileEntry struct {
 func (z *zipFileEntry) Name() string { return z.file.Name }
 func (z *zipFileEntry) IsDir() bool  { return z.file.FileInfo().IsDir() }
 func (z *zipFileEntry) Size() int64 {
-	size := int64(z.file.UncompressedSize64)
-	if uint64(size) != z.file.UncompressedSize64 {
+	if z.file.UncompressedSize64 > math.MaxInt64 {
 		return -1
 	}
-	return size
+	return int64(z.file.UncompressedSize64)
 }
 func (z *zipFileEntry) Open() (io.ReadCloser, error) { return z.file.Open() }
 

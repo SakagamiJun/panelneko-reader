@@ -1177,7 +1177,8 @@ func (a *App) RescanSource(sourceID string) error {
 
 func (a *App) assetHandler() http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if !library.IsLibraryAssetRequest(request.URL.Path) {
+		escapedPath := request.URL.EscapedPath()
+		if !library.IsLibraryAssetRequest(escapedPath) {
 			http.NotFound(writer, request)
 			return
 		}
@@ -1192,13 +1193,9 @@ func (a *App) assetHandler() http.Handler {
 		var defaultRoot string
 		for _, src := range sources {
 			if src.Enabled {
-				rootPath := src.Path
-				if fi, err := os.Stat(rootPath); err == nil && !fi.IsDir() && library.IsSupportedArchivePath(rootPath) {
-					rootPath = filepath.Dir(rootPath)
-				}
-				sourcesMap[src.ID] = rootPath
+				sourcesMap[src.ID] = src.Path
 				if src.ID == "default" || defaultRoot == "" {
-					defaultRoot = rootPath
+					defaultRoot = src.Path
 				}
 			}
 		}
@@ -1206,10 +1203,10 @@ func (a *App) assetHandler() http.Handler {
 			defaultRoot = a.settings.Get().LibraryRoot
 		}
 
-		if strings.HasPrefix(request.URL.Path, library.LibraryThumbnailPrefix) {
+		if strings.HasPrefix(escapedPath, library.LibraryThumbnailPrefix) {
 			quality := resolveThumbnailQuality(a.settings.Get())
 			cacheDir := filepath.Join(a.store.DataDir(), "cache", "thumbnails")
-			if err := library.ServeMultiSourceThumbnailWithQuality(sourcesMap, defaultRoot, cacheDir, request.URL.Path, writer, request, quality); err != nil {
+			if err := library.ServeMultiSourceThumbnailWithQuality(sourcesMap, defaultRoot, cacheDir, escapedPath, writer, request, quality); err != nil {
 				if os.IsNotExist(err) {
 					http.NotFound(writer, request)
 					return
@@ -1219,37 +1216,18 @@ func (a *App) assetHandler() http.Handler {
 			return
 		}
 
-		if strings.HasPrefix(request.URL.Path, library.LibraryArchiveAssetPrefix) {
-			reader, contentType, contentLength, err := library.OpenMultiSourceArchiveAsset(sourcesMap, defaultRoot, request.URL.Path)
-			if err != nil {
+		if strings.HasPrefix(escapedPath, library.LibraryArchiveAssetPrefix) {
+			if err := library.ServeMultiSourceArchiveAsset(sourcesMap, defaultRoot, escapedPath, writer, request); err != nil {
 				if os.IsNotExist(err) {
 					http.NotFound(writer, request)
 					return
 				}
 				http.Error(writer, err.Error(), http.StatusForbidden)
-				return
 			}
-			defer reader.Close()
-
-			writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-			if contentType != "" {
-				writer.Header().Set("Content-Type", contentType)
-			}
-			if contentLength >= 0 {
-				writer.Header().Set("Content-Length", fmt.Sprintf("%d", contentLength))
-				etag := fmt.Sprintf(`"%x-%x"`, len(request.URL.Path), contentLength)
-				writer.Header().Set("ETag", etag)
-				if match := request.Header.Get("If-None-Match"); match != "" && match == etag {
-					writer.WriteHeader(http.StatusNotModified)
-					return
-				}
-			}
-
-			_, _ = library.CopyStream(writer, reader)
 			return
 		}
 
-		targetPath, err := library.ResolveMultiSourceAssetPath(sourcesMap, defaultRoot, request.URL.Path)
+		targetPath, err := library.ResolveMultiSourceAssetPath(sourcesMap, defaultRoot, escapedPath)
 		if err != nil {
 			if os.IsNotExist(err) {
 				http.NotFound(writer, request)

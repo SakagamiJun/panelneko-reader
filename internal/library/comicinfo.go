@@ -8,13 +8,12 @@ import (
 	"strings"
 )
 
+const maxComicInfoBytes = 1 << 20 // 1 MiB
+
 type ComicInfo struct {
 	XMLName         xml.Name `xml:"ComicInfo"`
-	Series          string   `xml:"Series"`
 	Title           string   `xml:"Title"`
 	Number          string   `xml:"Number"`
-	Summary         string   `xml:"Summary"`
-	Writer          string   `xml:"Writer"`
 	ScanInformation string   `xml:"ScanInformation"`
 	Web             string   `xml:"Web"`
 	Notes           string   `xml:"Notes"`
@@ -27,7 +26,12 @@ func parseComicInfo(data []byte) (ComicInfo, error) {
 }
 
 func readComicInfoFromDir(dir string) (ComicInfo, bool) {
-	data, err := os.ReadFile(filepath.Join(dir, "ComicInfo.xml"))
+	f, err := os.Open(filepath.Join(dir, "ComicInfo.xml"))
+	if err != nil {
+		return ComicInfo{}, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxComicInfoBytes))
 	if err != nil {
 		return ComicInfo{}, false
 	}
@@ -43,7 +47,7 @@ func readComicInfoFromArchive(files []archiveFile) (ComicInfo, bool) {
 			if err != nil {
 				return ComicInfo{}, false
 			}
-			data, err := io.ReadAll(rc)
+			data, err := io.ReadAll(io.LimitReader(rc, maxComicInfoBytes))
 			_ = rc.Close()
 			if err != nil {
 				return ComicInfo{}, false

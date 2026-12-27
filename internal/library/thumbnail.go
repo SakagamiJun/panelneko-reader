@@ -42,10 +42,6 @@ const (
 	// High: Width 960, Quality 90 (Optimized for 4K 2x retina display and 4-column layout)
 	ThumbnailWidthHigh   = 960
 	ThumbnailQualityHigh = 90
-
-	// Legacy backward compatibility constants
-	DefaultThumbnailWidth = ThumbnailWidthLow
-	ThumbnailQuality      = 82
 )
 
 // ResolveThumbnailParams returns the target width and JPEG quality for a given ThumbnailQuality tier.
@@ -78,8 +74,11 @@ func BuildThumbnailURLWithQuality(rawURL string, quality contracts.ThumbnailQual
 		return ""
 	}
 	clean := StripThumbnailURL(rawURL)
+	if quality == contracts.ThumbnailQualityOff {
+		return clean
+	}
 	prefix := LibraryThumbnailPrefix + strings.TrimPrefix(clean, "/")
-	if quality == "" || quality == contracts.ThumbnailQualityOff {
+	if quality == "" {
 		return prefix
 	}
 	return fmt.Sprintf("%s?q=%s", prefix, quality)
@@ -128,10 +127,13 @@ func ClearThumbnailCache(cacheDir string) error {
 		return err
 	}
 
+	var firstErr error
 	for _, entry := range entries {
-		_ = os.Remove(filepath.Join(cacheDir, entry.Name()))
+		if err := os.Remove(filepath.Join(cacheDir, entry.Name())); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func computeThumbnailCacheKey(sourcePath string, modTime time.Time, entryPath string, targetWidth int, quality int) string {
@@ -204,7 +206,16 @@ func ServeMultiSourceThumbnailWithQuality(sourcesMap map[string]string, defaultR
 			return nil, nil
 		}
 
-		thumbSemaphore <- struct{}{}
+		// Acquire bounded concurrency slot while respecting request cancellation.
+		if r != nil {
+			select {
+			case thumbSemaphore <- struct{}{}:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		} else {
+			thumbSemaphore <- struct{}{}
+		}
 		defer func() { <-thumbSemaphore }()
 
 		if err := os.MkdirAll(cacheDir, 0o755); err != nil {
@@ -308,15 +319,64 @@ func ServeMultiSourceThumbnailWithQuality(sourcesMap map[string]string, defaultR
 	return serveMultiSourceFallbackAsset(sourcesMap, defaultRoot, subPath, w, r)
 }
 
+func computeArchiveAssetETag(archivePath string, modTime time.Time, entryPath string, contentLength int64) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s:%d:%s:%d", archivePath, modTime.UnixNano(), entryPath, contentLength)
+	return fmt.Sprintf(`"%s"`, hex.EncodeToString(h.Sum(nil))[:24])
+}
+
+// ServeMultiSourceArchiveAsset streams an image entry from a CBZ/CBR/ZIP/RAR archive with strong ETag caching.
+func ServeMultiSourceArchiveAsset(sourcesMap map[string]string, defaultRoot string, requestPath string, w http.ResponseWriter, r *http.Request) error {
+	archivePath, entryPath, err := resolveMultiSourceArchiveAssetRequest(sourcesMap, defaultRoot, requestPath)
+	if err != nil {
+		return err
+	}
+
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return fmt.Errorf("archive path is a directory")
+	}
+
+	reader, contentType, contentLength, err := openArchiveAssetResolved(archivePath, entryPath)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	if contentType != "" {
+		w.Header().Set("Content-Type", contentType)
+	}
+	if contentLength >= 0 {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", contentLength))
+		etag := computeArchiveAssetETag(archivePath, info.ModTime(), entryPath, contentLength)
+		w.Header().Set("ETag", etag)
+		if r != nil {
+			if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return nil
+			}
+		}
+	}
+
+	_, err = CopyStream(w, reader)
+	return err
+}
+
 func serveCachedThumbnail(cachedFilePath string, cacheKey string, w http.ResponseWriter, r *http.Request) {
 	etag := fmt.Sprintf(`"%s"`, cacheKey)
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("ETag", etag)
 
-	if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	if r != nil {
+		if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 	}
 
 	http.ServeFile(w, r, cachedFilePath)
@@ -324,28 +384,7 @@ func serveCachedThumbnail(cachedFilePath string, cacheKey string, w http.Respons
 
 func serveMultiSourceFallbackAsset(sourcesMap map[string]string, defaultRoot string, subPath string, w http.ResponseWriter, r *http.Request) error {
 	if strings.HasPrefix(subPath, LibraryArchiveAssetPrefix) {
-		reader, contentType, contentLength, err := OpenMultiSourceArchiveAsset(sourcesMap, defaultRoot, subPath)
-		if err != nil {
-			return err
-		}
-		defer reader.Close()
-
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		if contentType != "" {
-			w.Header().Set("Content-Type", contentType)
-		}
-		if contentLength >= 0 {
-			w.Header().Set("Content-Length", fmt.Sprintf("%d", contentLength))
-			etag := fmt.Sprintf(`"%x-%x"`, len(subPath), contentLength)
-			w.Header().Set("ETag", etag)
-			if match := r.Header.Get("If-None-Match"); match != "" && match == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return nil
-			}
-		}
-
-		_, err = CopyStream(w, reader)
-		return err
+		return ServeMultiSourceArchiveAsset(sourcesMap, defaultRoot, subPath, w, r)
 	}
 
 	targetPath, err := ResolveMultiSourceAssetPath(sourcesMap, defaultRoot, subPath)

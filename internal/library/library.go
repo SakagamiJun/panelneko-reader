@@ -21,6 +21,7 @@ import (
 
 	"github.com/sakagamijun/panelneko-reader/internal/contracts"
 	"github.com/sakagamijun/panelneko-reader/internal/logger"
+	"golang.org/x/sync/singleflight"
 )
 
 var libraryManifestSemaphore = make(chan struct{}, 32)
@@ -72,14 +73,12 @@ type chapterSourceDescriptor struct {
 }
 
 type chapterMetadata struct {
-	id          string
-	title       string
-	number      float64
-	sourceURL   string
-	completedAt string
-	group       string
-	web         string
-	notes       string
+	id        string
+	title     string
+	number    float64
+	sourceURL string
+	group     string
+	notes     string
 }
 
 type archiveEntry struct {
@@ -132,18 +131,32 @@ func getMangaModTime(mangaPath string, fallback int64) int64 {
 	if err != nil {
 		return fallback
 	}
-	max := info.ModTime().UnixNano()
-	if max < fallback {
-		max = fallback
+	maxTime := info.ModTime().UnixNano()
+	if maxTime < fallback {
+		maxTime = fallback
 	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil {
-			if t := info.ModTime().UnixNano(); t > max {
-				max = t
+		if ei, err := e.Info(); err == nil {
+			if t := ei.ModTime().UnixNano(); t > maxTime {
+				maxTime = t
+			}
+		}
+		// Check depth-2 subdirectories (e.g. group folders containing chapter CBZs).
+		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			subEntries, subErr := os.ReadDir(filepath.Join(mangaPath, e.Name()))
+			if subErr != nil {
+				continue
+			}
+			for _, se := range subEntries {
+				if si, err := se.Info(); err == nil {
+					if t := si.ModTime().UnixNano(); t > maxTime {
+						maxTime = t
+					}
+				}
 			}
 		}
 	}
-	return max
+	return maxTime
 }
 
 func ScanSource(source contracts.LibrarySource, prevItems map[string]contracts.LibraryManga, prevModTimes map[string]int64) ([]contracts.LibraryManga, map[string]int64, error) {
@@ -168,7 +181,7 @@ func ScanSourceContext(ctx context.Context, source contracts.LibrarySource, prev
 		return nil, nil, fmt.Errorf("stat library source: %w", err)
 	}
 	if !info.IsDir() {
-		if isSupportedArchivePath(outputRoot) {
+		if IsSupportedArchivePath(outputRoot) {
 			modTime := info.ModTime().UnixNano()
 			relPath := filepath.Base(outputRoot)
 			mangaID := EncodeMangaIDWithSource(sourceID, relPath)
@@ -181,7 +194,7 @@ func ScanSourceContext(ctx context.Context, source contracts.LibrarySource, prev
 			}
 
 			parentDir := filepath.Dir(outputRoot)
-			manifest, err := loadMangaManifestWithSource(parentDir, sourceID, outputRoot, relPath)
+			manifest, err := loadMangaManifestWithSourceContext(ctx, parentDir, sourceID, outputRoot, relPath)
 			if err != nil {
 				return nil, nil, fmt.Errorf("load archive source: %w", err)
 			}
@@ -215,232 +228,252 @@ func ScanSourceContext(ctx context.Context, source contracts.LibrarySource, prev
 
 	newModTimes := make(map[string]int64)
 
+	var candidates []os.DirEntry
+	for _, entry := range entries {
+		if entry.IsDir() || IsSupportedArchivePath(entry.Name()) {
+			candidates = append(candidates, entry)
+		}
+	}
+
 	var items []contracts.LibraryManga
 	var mu sync.Mutex
-	var wg sync.WaitGroup
 	var firstErr error
 	var errOnce sync.Once
 
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			break
-		}
-		if !entry.IsDir() && !isSupportedArchivePath(entry.Name()) {
-			continue
-		}
+	workerCount := min(len(candidates), 8)
+	if workerCount == 0 {
+		return items, newModTimes, nil
+	}
 
+	jobs := make(chan os.DirEntry)
+	var wg sync.WaitGroup
+	for range workerCount {
 		wg.Add(1)
-		go func(entry os.DirEntry) {
+		go func() {
 			defer wg.Done()
-			if ctx.Err() != nil {
-				return
-			}
-			entryPath := filepath.Join(outputRoot, entry.Name())
-
-			info, err := entry.Info()
-			if err != nil {
-				logger.Get().Warn("Skipping library entry %s: %v", entry.Name(), err)
-				errOnce.Do(func() { firstErr = err })
-				return
-			}
-
-			if hasCollectionMarker(entryPath) {
-				subEntries, err := os.ReadDir(entryPath)
-				if err != nil {
-					logger.Get().Warn("Skipping collection %s: %v", entry.Name(), err)
-					errOnce.Do(func() { firstErr = err })
+			for entry := range jobs {
+				if ctx.Err() != nil {
 					return
 				}
+				entryPath := filepath.Join(outputRoot, entry.Name())
 
-				collRelativePath := filepath.ToSlash(entry.Name())
-
-				// Compute the aggregate mod time for the entire collection.
-				var collModTimeMax int64 = info.ModTime().UnixNano()
-				for _, subEntry := range subEntries {
-					if !subEntry.IsDir() && !isSupportedArchivePath(subEntry.Name()) {
-						continue
-					}
-					subPath := filepath.Join(entryPath, subEntry.Name())
-					subInfo, err := subEntry.Info()
-					if err != nil {
-						continue
-					}
-					subModTime := getMangaModTime(subPath, subInfo.ModTime().UnixNano())
-					if subModTime > collModTimeMax {
-						collModTimeMax = subModTime
-					}
+				info, err := entry.Info()
+				if err != nil {
+					logger.Get().Warn("Skipping library entry %s: %v", entry.Name(), err)
+					errOnce.Do(func() { firstErr = err })
+					continue
 				}
 
-				// Collection-level cache: if the aggregate mod time is unchanged,
-				// reuse all previously cached items for this collection.
-				if prevTime, ok := prevModTimes[collRelativePath]; ok && prevTime == collModTimeMax {
-					if prevColl, ok := prevItems[collRelativePath]; ok && prevColl.IsCollection {
-						mu.Lock()
-						prevColl.SourceID = sourceID
-						prevColl.IsAvailable = true
-						items = append(items, prevColl)
-						newModTimes[prevColl.ID] = collModTimeMax
-						for _, prev := range prevItems {
-							if prev.ParentPath == collRelativePath {
-								prev.SourceID = sourceID
-								prev.IsAvailable = true
-								items = append(items, prev)
-								newModTimes[prev.ID] = prevModTimes[prev.RelativePath]
-							}
+				if hasCollectionMarker(entryPath) {
+					subEntries, err := os.ReadDir(entryPath)
+					if err != nil {
+						logger.Get().Warn("Skipping collection %s: %v", entry.Name(), err)
+						errOnce.Do(func() { firstErr = err })
+						continue
+					}
+
+					collRelativePath := filepath.ToSlash(entry.Name())
+
+					// Compute the aggregate mod time for the entire collection.
+					var collModTimeMax int64 = info.ModTime().UnixNano()
+					for _, subEntry := range subEntries {
+						if !subEntry.IsDir() && !IsSupportedArchivePath(subEntry.Name()) {
+							continue
 						}
-						mu.Unlock()
-						return
+						subPath := filepath.Join(entryPath, subEntry.Name())
+						subInfo, err := subEntry.Info()
+						if err != nil {
+							continue
+						}
+						subModTime := getMangaModTime(subPath, subInfo.ModTime().UnixNano())
+						if subModTime > collModTimeMax {
+							collModTimeMax = subModTime
+						}
 					}
-				}
 
-				var collItems []contracts.LibraryManga
-				var collModTimes = make(map[string]int64)
-
-				for _, subEntry := range subEntries {
-					if !subEntry.IsDir() && !isSupportedArchivePath(subEntry.Name()) {
-						continue
-					}
-					subPath := filepath.Join(entryPath, subEntry.Name())
-					subRelPath := filepath.ToSlash(filepath.Join(entry.Name(), subEntry.Name()))
-					subInfo, err := subEntry.Info()
-					if err != nil {
-						continue
-					}
-					subModTime := getMangaModTime(subPath, subInfo.ModTime().UnixNano())
-
-					if prevTime, ok := prevModTimes[subRelPath]; ok && prevTime == subModTime {
-						if prevItem, ok := prevItems[subRelPath]; ok {
-							prevItem.SourceID = sourceID
-							prevItem.IsAvailable = true
-							collItems = append(collItems, prevItem)
-							collModTimes[prevItem.ID] = subModTime
+					// Collection-level cache: if the aggregate mod time is unchanged,
+					// reuse all previously cached items for this collection.
+					if prevTime, ok := prevModTimes[collRelativePath]; ok && prevTime == collModTimeMax {
+						if prevColl, ok := prevItems[collRelativePath]; ok && prevColl.IsCollection {
+							mu.Lock()
+							prevColl.SourceID = sourceID
+							prevColl.IsAvailable = true
+							items = append(items, prevColl)
+							newModTimes[prevColl.ID] = collModTimeMax
+							for _, prev := range prevItems {
+								if prev.ParentPath == collRelativePath {
+									prev.SourceID = sourceID
+									prev.IsAvailable = true
+									items = append(items, prev)
+									newModTimes[prev.ID] = prevModTimes[prev.RelativePath]
+								}
+							}
+							mu.Unlock()
 							continue
 						}
 					}
 
-					manifest, err := loadMangaManifestWithSource(outputRoot, sourceID, subPath, subRelPath)
-					if err != nil {
-						logger.Get().Warn("Skipping library entry %s: %v", subRelPath, err)
-						continue
-					}
-					if len(manifest.reader.Chapters) == 0 {
-						continue
-					}
+					var collItems []contracts.LibraryManga
+					var collModTimes = make(map[string]int64)
 
-					subItem := contracts.LibraryManga{
-						ID:            manifest.reader.MangaID,
-						SourceID:      sourceID,
-						Title:         manifest.reader.Title,
-						SourceURL:     manifest.sourceURL,
-						RelativePath:  manifest.relativePath,
-						ParentPath:    filepath.ToSlash(entry.Name()),
-						IsCollection:  false,
-						MangaCount:    0,
-						CoverImageURL: BuildThumbnailURL(manifest.reader.CoverImageURL),
-						ChapterCount:  len(manifest.reader.Chapters),
-						PageCount:     manifest.reader.TotalPages,
-						LastUpdated:   manifest.updatedAt.UTC().Format(time.RFC3339),
-						IsAvailable:   true,
-					}
-
-					collItems = append(collItems, subItem)
-					collModTimes[subItem.ID] = subModTime
-				}
-
-				if len(collItems) > 0 {
-					sort.SliceStable(collItems, func(i, j int) bool {
-						return naturalLess(collItems[i].Title, collItems[j].Title)
-					})
-
-					totalChapters := 0
-					totalPages := 0
-					latestUpdate := time.Unix(0, collModTimeMax).UTC()
-					coverURL := collItems[0].CoverImageURL
-
-					for _, child := range collItems {
-						totalChapters += child.ChapterCount
-						totalPages += child.PageCount
-						if t, err := time.Parse(time.RFC3339, child.LastUpdated); err == nil && t.After(latestUpdate) {
-							latestUpdate = t
+					for _, subEntry := range subEntries {
+						if ctx.Err() != nil {
+							return
 						}
+						if !subEntry.IsDir() && !IsSupportedArchivePath(subEntry.Name()) {
+							continue
+						}
+						subPath := filepath.Join(entryPath, subEntry.Name())
+						subRelPath := filepath.ToSlash(filepath.Join(entry.Name(), subEntry.Name()))
+						subInfo, err := subEntry.Info()
+						if err != nil {
+							continue
+						}
+						subModTime := getMangaModTime(subPath, subInfo.ModTime().UnixNano())
+
+						if prevTime, ok := prevModTimes[subRelPath]; ok && prevTime == subModTime {
+							if prevItem, ok := prevItems[subRelPath]; ok {
+								prevItem.SourceID = sourceID
+								prevItem.IsAvailable = true
+								collItems = append(collItems, prevItem)
+								collModTimes[prevItem.ID] = subModTime
+								continue
+							}
+						}
+
+						manifest, err := loadMangaManifestWithSourceContext(ctx, outputRoot, sourceID, subPath, subRelPath)
+						if err != nil {
+							logger.Get().Warn("Skipping library entry %s: %v", subRelPath, err)
+							continue
+						}
+						if len(manifest.reader.Chapters) == 0 {
+							continue
+						}
+
+						subItem := contracts.LibraryManga{
+							ID:            manifest.reader.MangaID,
+							SourceID:      sourceID,
+							Title:         manifest.reader.Title,
+							SourceURL:     manifest.sourceURL,
+							RelativePath:  manifest.relativePath,
+							ParentPath:    filepath.ToSlash(entry.Name()),
+							IsCollection:  false,
+							MangaCount:    0,
+							CoverImageURL: BuildThumbnailURL(manifest.reader.CoverImageURL),
+							ChapterCount:  len(manifest.reader.Chapters),
+							PageCount:     manifest.reader.TotalPages,
+							LastUpdated:   manifest.updatedAt.UTC().Format(time.RFC3339),
+							IsAvailable:   true,
+						}
+
+						collItems = append(collItems, subItem)
+						collModTimes[subItem.ID] = subModTime
 					}
 
-					collItem := contracts.LibraryManga{
-						ID:            EncodeMangaIDWithSource(sourceID, collRelativePath),
-						SourceID:      sourceID,
-						Title:         entry.Name(),
-						SourceURL:     "",
-						RelativePath:  collRelativePath,
-						ParentPath:    "",
-						IsCollection:  true,
-						MangaCount:    len(collItems),
-						CoverImageURL: coverURL,
-						ChapterCount:  totalChapters,
-						PageCount:     totalPages,
-						LastUpdated:   latestUpdate.Format(time.RFC3339),
-						IsAvailable:   true,
-					}
+					if len(collItems) > 0 {
+						sort.SliceStable(collItems, func(i, j int) bool {
+							return naturalLess(collItems[i].Title, collItems[j].Title)
+						})
 
-					mu.Lock()
-					items = append(items, collItem)
-					newModTimes[collItem.ID] = collModTimeMax
-					for _, ci := range collItems {
-						items = append(items, ci)
-						newModTimes[ci.ID] = collModTimes[ci.ID]
+						totalChapters := 0
+						totalPages := 0
+						latestUpdate := time.Unix(0, collModTimeMax).UTC()
+						coverURL := collItems[0].CoverImageURL
+
+						for _, child := range collItems {
+							totalChapters += child.ChapterCount
+							totalPages += child.PageCount
+							if t, err := time.Parse(time.RFC3339, child.LastUpdated); err == nil && t.After(latestUpdate) {
+								latestUpdate = t
+							}
+						}
+
+						collItem := contracts.LibraryManga{
+							ID:            EncodeMangaIDWithSource(sourceID, collRelativePath),
+							SourceID:      sourceID,
+							Title:         entry.Name(),
+							SourceURL:     "",
+							RelativePath:  collRelativePath,
+							ParentPath:    "",
+							IsCollection:  true,
+							MangaCount:    len(collItems),
+							CoverImageURL: coverURL,
+							ChapterCount:  totalChapters,
+							PageCount:     totalPages,
+							LastUpdated:   latestUpdate.Format(time.RFC3339),
+							IsAvailable:   true,
+						}
+
+						mu.Lock()
+						items = append(items, collItem)
+						newModTimes[collItem.ID] = collModTimeMax
+						for _, ci := range collItems {
+							items = append(items, ci)
+							newModTimes[ci.ID] = collModTimes[ci.ID]
+						}
+						mu.Unlock()
 					}
-					mu.Unlock()
+					continue
 				}
-				return
-			}
 
-			modTime := getMangaModTime(entryPath, info.ModTime().UnixNano())
-			relPath := filepath.ToSlash(entry.Name())
+				modTime := getMangaModTime(entryPath, info.ModTime().UnixNano())
+				relPath := filepath.ToSlash(entry.Name())
 
-			if prevTime, ok := prevModTimes[relPath]; ok && prevTime == modTime {
-				if prevItem, ok := prevItems[relPath]; ok && !prevItem.IsCollection {
-					mu.Lock()
-					prevItem.SourceID = sourceID
-					prevItem.IsAvailable = true
-					items = append(items, prevItem)
-					newModTimes[prevItem.ID] = modTime
-					mu.Unlock()
-					return
+				if prevTime, ok := prevModTimes[relPath]; ok && prevTime == modTime {
+					if prevItem, ok := prevItems[relPath]; ok && !prevItem.IsCollection {
+						mu.Lock()
+						prevItem.SourceID = sourceID
+						prevItem.IsAvailable = true
+						items = append(items, prevItem)
+						newModTimes[prevItem.ID] = modTime
+						mu.Unlock()
+						continue
+					}
 				}
-			}
 
-			manifest, err := loadMangaManifestWithSource(outputRoot, sourceID, entryPath, relPath)
-			if err != nil {
-				logger.Get().Warn("Skipping library entry %s: %v", relPath, err)
-				errOnce.Do(func() { firstErr = err })
-				return
-			}
-			if len(manifest.reader.Chapters) == 0 {
-				return
-			}
+				manifest, err := loadMangaManifestWithSourceContext(ctx, outputRoot, sourceID, entryPath, relPath)
+				if err != nil {
+					logger.Get().Warn("Skipping library entry %s: %v", relPath, err)
+					errOnce.Do(func() { firstErr = err })
+					continue
+				}
+				if len(manifest.reader.Chapters) == 0 {
+					continue
+				}
 
-			item := contracts.LibraryManga{
-				ID:            manifest.reader.MangaID,
-				SourceID:      sourceID,
-				Title:         manifest.reader.Title,
-				SourceURL:     manifest.sourceURL,
-				RelativePath:  manifest.relativePath,
-				ParentPath:    "",
-				IsCollection:  false,
-				MangaCount:    0,
-				CoverImageURL: BuildThumbnailURL(manifest.reader.CoverImageURL),
-				ChapterCount:  len(manifest.reader.Chapters),
-				PageCount:     manifest.reader.TotalPages,
-				LastUpdated:   manifest.updatedAt.UTC().Format(time.RFC3339),
-				IsAvailable:   true,
-			}
+				item := contracts.LibraryManga{
+					ID:            manifest.reader.MangaID,
+					SourceID:      sourceID,
+					Title:         manifest.reader.Title,
+					SourceURL:     manifest.sourceURL,
+					RelativePath:  manifest.relativePath,
+					ParentPath:    "",
+					IsCollection:  false,
+					MangaCount:    0,
+					CoverImageURL: BuildThumbnailURL(manifest.reader.CoverImageURL),
+					ChapterCount:  len(manifest.reader.Chapters),
+					PageCount:     manifest.reader.TotalPages,
+					LastUpdated:   manifest.updatedAt.UTC().Format(time.RFC3339),
+					IsAvailable:   true,
+				}
 
-			mu.Lock()
-			items = append(items, item)
-			newModTimes[item.ID] = modTime
-			mu.Unlock()
-		}(entry)
+				mu.Lock()
+				items = append(items, item)
+				newModTimes[item.ID] = modTime
+				mu.Unlock()
+			}
+		}()
 	}
 
+dispatchLoop:
+	for _, entry := range candidates {
+		select {
+		case jobs <- entry:
+		case <-ctx.Done():
+			break dispatchLoop
+		}
+	}
+	close(jobs)
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
@@ -499,7 +532,11 @@ func ScanAllSourcesContext(
 				return
 			}
 
-			sem <- struct{}{}
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
 			defer func() { <-sem }()
 
 			sourcePrevItems := prevItemsBySource[source.ID]
@@ -536,6 +573,49 @@ func ScanAllSourcesContext(
 	return results
 }
 
+func loadManifestFromFallbackSources(sources []contracts.LibrarySource, excludeSourceID string, relativePath string) (contracts.ReaderManifest, bool) {
+	for i := range sources {
+		if !sources[i].Enabled || (excludeSourceID != "" && sources[i].ID == excludeSourceID) {
+			continue
+		}
+		var candDir string
+		var rootPath string
+		sInfo, sErr := os.Stat(sources[i].Path)
+		if sErr == nil && !sInfo.IsDir() && IsSupportedArchivePath(sources[i].Path) {
+			if filepath.Base(sources[i].Path) == filepath.Clean(relativePath) {
+				candDir = sources[i].Path
+				rootPath = filepath.Dir(sources[i].Path)
+			}
+		} else if dir, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
+			candDir = dir
+			rootPath = sources[i].Path
+		}
+		if candDir != "" {
+			if manifest, mErr := loadMangaManifestWithSourceContext(context.Background(), rootPath, sources[i].ID, candDir, relativePath); mErr == nil && len(manifest.reader.Chapters) > 0 {
+				return manifest.reader, true
+			}
+		}
+	}
+	return contracts.ReaderManifest{}, false
+}
+
+func resolveDirectoryFromFallbackSources(sources []contracts.LibrarySource, excludeSourceID string, relativePath string) (string, bool) {
+	for i := range sources {
+		if !sources[i].Enabled || (excludeSourceID != "" && sources[i].ID == excludeSourceID) {
+			continue
+		}
+		if cand, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
+			if candInfo, statErr := os.Stat(cand); statErr == nil {
+				if !candInfo.IsDir() {
+					return filepath.Dir(cand), true
+				}
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
 func GetReaderManifestWithSources(sources []contracts.LibrarySource, mangaID string) (contracts.ReaderManifest, error) {
 	sourceID, relativePath, err := DecodeMangaIDWithSource(mangaID)
 	if err != nil {
@@ -553,52 +633,16 @@ func GetReaderManifestWithSources(sources []contracts.LibrarySource, mangaID str
 		if (sourceID == "default" || sourceID == "") && len(sources) > 0 {
 			matchedSource = &sources[0]
 		} else {
-			// If sourceID was not matched, attempt fallback search across enabled sources
-			for i := range sources {
-				if !sources[i].Enabled {
-					continue
-				}
-				var candDir string
-				var rootPath string
-				sInfo, sErr := os.Stat(sources[i].Path)
-				if sErr == nil && !sInfo.IsDir() && isSupportedArchivePath(sources[i].Path) {
-					candDir = sources[i].Path
-					rootPath = filepath.Dir(sources[i].Path)
-				} else if dir, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
-					candDir = dir
-					rootPath = sources[i].Path
-				}
-				if candDir != "" {
-					if manifest, mErr := loadMangaManifestWithSource(rootPath, sources[i].ID, candDir, relativePath); mErr == nil && len(manifest.reader.Chapters) > 0 {
-						return manifest.reader, nil
-					}
-				}
+			if manifest, ok := loadManifestFromFallbackSources(sources, "", relativePath); ok {
+				return manifest, nil
 			}
 			return contracts.ReaderManifest{}, fmt.Errorf("library source %q not found", sourceID)
 		}
 	}
 
 	if !matchedSource.Enabled {
-		// If matched source is disabled, attempt fallback search across other enabled sources
-		for i := range sources {
-			if !sources[i].Enabled || sources[i].ID == matchedSource.ID {
-				continue
-			}
-			var fallbackCandDir string
-			var fallbackRoot string
-			fbInfo, fbErr := os.Stat(sources[i].Path)
-			if fbErr == nil && !fbInfo.IsDir() && isSupportedArchivePath(sources[i].Path) {
-				fallbackCandDir = sources[i].Path
-				fallbackRoot = filepath.Dir(sources[i].Path)
-			} else if dir, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
-				fallbackCandDir = dir
-				fallbackRoot = sources[i].Path
-			}
-			if fallbackCandDir != "" {
-				if manifest, mErr := loadMangaManifestWithSource(fallbackRoot, sources[i].ID, fallbackCandDir, relativePath); mErr == nil && len(manifest.reader.Chapters) > 0 {
-					return manifest.reader, nil
-				}
-			}
+		if manifest, ok := loadManifestFromFallbackSources(sources, matchedSource.ID, relativePath); ok {
+			return manifest, nil
 		}
 		return contracts.ReaderManifest{}, fmt.Errorf("library source %q is disabled", matchedSource.Name)
 	}
@@ -607,7 +651,7 @@ func GetReaderManifestWithSources(sources []contracts.LibrarySource, mangaID str
 	var candDir string
 	var rootPath string
 	srcInfo, sErr := os.Stat(matchedSource.Path)
-	if sErr == nil && !srcInfo.IsDir() && isSupportedArchivePath(matchedSource.Path) {
+	if sErr == nil && !srcInfo.IsDir() && IsSupportedArchivePath(matchedSource.Path) {
 		candDir = matchedSource.Path
 		rootPath = filepath.Dir(matchedSource.Path)
 	} else if dir, err := resolveWithinRoot(matchedSource.Path, relativePath); err == nil {
@@ -618,7 +662,7 @@ func GetReaderManifestWithSources(sources []contracts.LibrarySource, mangaID str
 	}
 
 	if candDir != "" {
-		manifest, mErr := loadMangaManifestWithSource(rootPath, matchedSource.ID, candDir, relativePath)
+		manifest, mErr := loadMangaManifestWithSourceContext(context.Background(), rootPath, matchedSource.ID, candDir, relativePath)
 		if mErr == nil {
 			return manifest.reader, nil
 		}
@@ -626,25 +670,8 @@ func GetReaderManifestWithSources(sources []contracts.LibrarySource, mangaID str
 	}
 
 	if len(sources) > 1 {
-		for i := range sources {
-			if !sources[i].Enabled || sources[i].ID == matchedSource.ID {
-				continue
-			}
-			var fallbackCandDir string
-			var fallbackRoot string
-			fbInfo, fbErr := os.Stat(sources[i].Path)
-			if fbErr == nil && !fbInfo.IsDir() && isSupportedArchivePath(sources[i].Path) {
-				fallbackCandDir = sources[i].Path
-				fallbackRoot = filepath.Dir(sources[i].Path)
-			} else if dir, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
-				fallbackCandDir = dir
-				fallbackRoot = sources[i].Path
-			}
-			if fallbackCandDir != "" {
-				if manifest, mErr := loadMangaManifestWithSource(fallbackRoot, sources[i].ID, fallbackCandDir, relativePath); mErr == nil && len(manifest.reader.Chapters) > 0 {
-					return manifest.reader, nil
-				}
-			}
+		if manifest, ok := loadManifestFromFallbackSources(sources, matchedSource.ID, relativePath); ok {
+			return manifest, nil
 		}
 	}
 	return contracts.ReaderManifest{}, primaryErr
@@ -668,24 +695,14 @@ func ResolveDirectoryPathWithSources(sources []contracts.LibrarySource, mangaID 
 		if (sourceID == "default" || sourceID == "") && len(sources) > 0 {
 			matchedSource = &sources[0]
 		} else {
-			for i := range sources {
-				if !sources[i].Enabled {
-					continue
-				}
-				if cand, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
-					if candInfo, statErr := os.Stat(cand); statErr == nil {
-						if !candInfo.IsDir() {
-							return filepath.Dir(cand), nil
-						}
-						return cand, nil
-					}
-				}
+			if dir, ok := resolveDirectoryFromFallbackSources(sources, "", relativePath); ok {
+				return dir, nil
 			}
 			return "", fmt.Errorf("library source %q not found", sourceID)
 		}
 	}
 
-	if fi, sErr := os.Stat(matchedSource.Path); sErr == nil && !fi.IsDir() && isSupportedArchivePath(matchedSource.Path) {
+	if fi, sErr := os.Stat(matchedSource.Path); sErr == nil && !fi.IsDir() && IsSupportedArchivePath(matchedSource.Path) {
 		return matchedSource.Path, nil
 	}
 
@@ -700,18 +717,8 @@ func ResolveDirectoryPathWithSources(sources []contracts.LibrarySource, mangaID 
 	}
 
 	// Fallback across other enabled sources if primary source path failed or is inaccessible
-	for i := range sources {
-		if !sources[i].Enabled || sources[i].ID == matchedSource.ID {
-			continue
-		}
-		if cand, cErr := resolveWithinRoot(sources[i].Path, relativePath); cErr == nil {
-			if candInfo, statErr := os.Stat(cand); statErr == nil {
-				if !candInfo.IsDir() {
-					return filepath.Dir(cand), nil
-				}
-				return cand, nil
-			}
-		}
+	if dir, ok := resolveDirectoryFromFallbackSources(sources, matchedSource.ID, relativePath); ok {
+		return dir, nil
 	}
 
 	if err != nil {
@@ -795,10 +802,35 @@ func OpenDirectoryInFileManager(dirPath string) error {
 	default:
 		cmd = exec.Command("xdg-open", dirPath)
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 var FileOpener = OpenDirectoryInFileManager
+
+func isSingleArchiveRoot(root string) bool {
+	if !IsSupportedArchivePath(root) {
+		return false
+	}
+	info, err := os.Stat(root)
+	return err == nil && !info.IsDir()
+}
+
+func resolveArchivePathForRoot(root string, archiveRelativePath string) (string, error) {
+	if isSingleArchiveRoot(root) {
+		cleanRel := filepath.Clean(filepath.FromSlash(archiveRelativePath))
+		if cleanRel == filepath.Base(root) {
+			return root, nil
+		}
+		return "", fmt.Errorf("archive path %q does not match single archive source", archiveRelativePath)
+	}
+	return resolveWithinRoot(root, filepath.FromSlash(archiveRelativePath))
+}
 
 func ResolveMultiSourceAssetPath(sourcesMap map[string]string, defaultRoot string, requestPath string) (string, error) {
 	if !strings.HasPrefix(requestPath, LibraryAssetPrefix) {
@@ -832,16 +864,21 @@ func ResolveMultiSourceAssetPath(sourcesMap map[string]string, defaultRoot strin
 		return "", fmt.Errorf("decode asset path: %w", err)
 	}
 
-	targetPath, err := resolveWithinRoot(root, filepath.FromSlash(decodedPath))
-	if err == nil && isSupportedImagePath(targetPath) {
-		if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
-			return targetPath, nil
+	var targetPath string
+	if !isSingleArchiveRoot(root) {
+		targetPath, err = resolveWithinRoot(root, filepath.FromSlash(decodedPath))
+		if err == nil && isSupportedImagePath(targetPath) {
+			if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
+				return targetPath, nil
+			}
 		}
+	} else {
+		err = fmt.Errorf("single archive source does not serve loose files")
 	}
 
-	// Fallback across other sources in sourcesMap if primary root does not contain the file
+	// Fallback across other directory sources in sourcesMap if primary root does not contain the file
 	for _, srcPath := range sourcesMap {
-		if srcPath == root || srcPath == "" {
+		if srcPath == root || srcPath == "" || isSingleArchiveRoot(srcPath) {
 			continue
 		}
 		if cand, cErr := resolveWithinRoot(srcPath, filepath.FromSlash(decodedPath)); cErr == nil && isSupportedImagePath(cand) {
@@ -884,6 +921,10 @@ func OpenMultiSourceArchiveAsset(sourcesMap map[string]string, defaultRoot strin
 		return nil, "", -1, fmt.Errorf("archive path is a directory")
 	}
 
+	return openArchiveAssetResolved(archivePath, entryPath)
+}
+
+func openArchiveAssetResolved(archivePath string, entryPath string) (io.ReadCloser, string, int64, error) {
 	cacheEntry, err := acquireArchive(archivePath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -915,24 +956,6 @@ func OpenMultiSourceArchiveAsset(sourcesMap map[string]string, defaultRoot strin
 		entryReader: entryReader,
 		cacheEntry:  cacheEntry,
 	}, contentType, size, nil
-}
-
-func AssetURLForSourcePath(outputRoot string, sourceID string, filePath string) (string, error) {
-	relativePath, err := relativePathWithinRoot(outputRoot, filePath)
-	if err != nil {
-		return "", err
-	}
-
-	segments := strings.Split(relativePath, "/")
-	for index, segment := range segments {
-		segments[index] = url.PathEscape(segment)
-	}
-
-	if sourceID != "" && sourceID != "default" {
-		return LibraryAssetPrefix + LibrarySourceAssetPrefix + url.PathEscape(sourceID) + "/" + strings.Join(segments, "/"), nil
-	}
-
-	return LibraryAssetPrefix + strings.Join(segments, "/"), nil
 }
 
 func ArchiveAssetURLForSource(outputRoot string, sourceID string, archivePath string, entryPath string) (string, error) {
@@ -969,7 +992,13 @@ func ArchiveAssetURLForSource(outputRoot string, sourceID string, archivePath st
 		encodePathToken(normalizedEntryPath), nil
 }
 
-func loadMangaManifestWithSource(outputRoot string, sourceID string, mangaPath string, relativePath string) (mangaManifest, error) {
+func loadMangaManifestWithSourceContext(ctx context.Context, outputRoot string, sourceID string, mangaPath string, relativePath string) (mangaManifest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return mangaManifest{}, err
+	}
 	info, err := os.Stat(mangaPath)
 	if err != nil {
 		return mangaManifest{}, fmt.Errorf("stat manga path: %w", err)
@@ -979,7 +1008,7 @@ func loadMangaManifestWithSource(outputRoot string, sourceID string, mangaPath s
 	title := filepath.Base(mangaPath)
 
 	if !info.IsDir() {
-		if isSupportedArchivePath(mangaPath) {
+		if IsSupportedArchivePath(mangaPath) {
 			title = strings.TrimSuffix(title, filepath.Ext(title))
 			descriptors = append(descriptors, chapterSourceDescriptor{
 				kind: chapterSourceArchive,
@@ -1003,7 +1032,7 @@ func loadMangaManifestWithSource(outputRoot string, sourceID string, mangaPath s
 					return mangaManifest{}, fmt.Errorf("resolve chapters in %s: %w", entry.Name(), err)
 				}
 				descriptors = append(descriptors, resolved...)
-			case isSupportedArchivePath(entry.Name()):
+			case IsSupportedArchivePath(entry.Name()):
 				descriptors = append(descriptors, chapterSourceDescriptor{
 					kind: chapterSourceArchive,
 					path: filepath.Join(mangaPath, entry.Name()),
@@ -1036,41 +1065,64 @@ func loadMangaManifestWithSource(outputRoot string, sourceID string, mangaPath s
 	)
 
 	var mu sync.Mutex
-	var wg sync.WaitGroup
 	var firstErr error
 	var errOnce sync.Once
 
-	for _, descriptor := range descriptors {
-		wg.Add(1)
-		go func(descriptor chapterSourceDescriptor) {
-			defer wg.Done()
+	if len(descriptors) > 0 {
+		workerCount := min(len(descriptors), 8)
+		jobs := make(chan chapterSourceDescriptor)
+		var wg sync.WaitGroup
 
-			libraryManifestSemaphore <- struct{}{}
-			source, err := loadChapterSource(outputRoot, sourceID, descriptor)
-			<-libraryManifestSemaphore
+		for range workerCount {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for descriptor := range jobs {
+					select {
+					case libraryManifestSemaphore <- struct{}{}:
+					case <-ctx.Done():
+						return
+					}
+					source, loadErr := loadChapterSource(outputRoot, sourceID, descriptor)
+					<-libraryManifestSemaphore
 
-			if err != nil {
-				errOnce.Do(func() { firstErr = err })
-				return
-			}
-			if len(source.pages) == 0 {
-				return
-			}
+					if loadErr != nil {
+						errOnce.Do(func() { firstErr = loadErr })
+						continue
+					}
+					if len(source.pages) == 0 {
+						continue
+					}
 
-			mu.Lock()
-			if source.updatedAt.After(updatedAt) {
-				updatedAt = source.updatedAt
+					mu.Lock()
+					if source.updatedAt.After(updatedAt) {
+						updatedAt = source.updatedAt
+					}
+					if sourceURL == "" && source.sourceURL != "" {
+						sourceURL = source.sourceURL
+					}
+					totalPages += len(source.pages)
+					chapters = append(chapters, source)
+					mu.Unlock()
+				}
+			}()
+		}
+
+	chapterDispatch:
+		for _, descriptor := range descriptors {
+			select {
+			case jobs <- descriptor:
+			case <-ctx.Done():
+				break chapterDispatch
 			}
-			if sourceURL == "" && source.sourceURL != "" {
-				sourceURL = source.sourceURL
-			}
-			totalPages += len(source.pages)
-			chapters = append(chapters, source)
-			mu.Unlock()
-		}(descriptor)
+		}
+		close(jobs)
+		wg.Wait()
 	}
 
-	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return mangaManifest{}, err
+	}
 	if firstErr != nil {
 		return mangaManifest{}, firstErr
 	}
@@ -1154,16 +1206,15 @@ func loadDirectoryChapterSource(outputRoot string, sourceID string, descriptor c
 	}
 
 	return chapterSource{
-		id:          metadata.id,
-		title:       metadata.title,
-		number:      metadata.number,
-		sourceURL:   metadata.sourceURL,
-		completedAt: metadata.completedAt,
-		group:       metadata.group,
-		notes:       metadata.notes,
-		localPath:   chapterDir,
-		pages:       pages,
-		updatedAt:   stat.ModTime(),
+		id:        metadata.id,
+		title:     metadata.title,
+		number:    metadata.number,
+		sourceURL: metadata.sourceURL,
+		group:     metadata.group,
+		notes:     metadata.notes,
+		localPath: chapterDir,
+		pages:     pages,
+		updatedAt: stat.ModTime(),
 	}, nil
 }
 
@@ -1200,16 +1251,15 @@ func loadArchiveChapterSource(outputRoot string, sourceID string, descriptor cha
 	}
 
 	return chapterSource{
-		id:          metadata.id,
-		title:       metadata.title,
-		number:      metadata.number,
-		sourceURL:   metadata.sourceURL,
-		completedAt: metadata.completedAt,
-		group:       metadata.group,
-		notes:       metadata.notes,
-		localPath:   archivePath,
-		pages:       pages,
-		updatedAt:   stat.ModTime(),
+		id:        metadata.id,
+		title:     metadata.title,
+		number:    metadata.number,
+		sourceURL: metadata.sourceURL,
+		group:     metadata.group,
+		notes:     metadata.notes,
+		localPath: archivePath,
+		pages:     pages,
+		updatedAt: stat.ModTime(),
 	}, nil
 }
 
@@ -1227,32 +1277,11 @@ type archiveCacheEntry struct {
 var (
 	acMutex   sync.Mutex
 	acEntries = make(map[string]*archiveCacheEntry)
+	acFlight  singleflight.Group
 )
 
-func acquireArchive(archivePath string) (*archiveCacheEntry, error) {
-	info, err := os.Stat(archivePath)
-	if err != nil {
-		return nil, err
-	}
-	modTime := info.ModTime()
-
-	acMutex.Lock()
-	defer acMutex.Unlock()
-
-	if entry, ok := acEntries[archivePath]; ok {
-		if entry.modTime.Equal(modTime) {
-			entry.refs++
-			entry.lastUse = time.Now()
-			return entry, nil
-		}
-		// File modified: remove stale entry from cache map
-		if entry.refs == 0 {
-			entry.handle.Close()
-		}
-		delete(acEntries, archivePath)
-	}
-
-	for len(acEntries) >= 3 {
+func evictIdleArchiveLocked(maxKeep int) {
+	for len(acEntries) > maxKeep {
 		var oldestPath string
 		var oldestTime time.Time
 		for p, e := range acEntries {
@@ -1263,40 +1292,126 @@ func acquireArchive(archivePath string) (*archiveCacheEntry, error) {
 				}
 			}
 		}
-		if oldestPath != "" {
-			acEntries[oldestPath].handle.Close()
-			delete(acEntries, oldestPath)
-		} else {
+		if oldestPath == "" {
 			break
 		}
+		_ = acEntries[oldestPath].handle.Close()
+		delete(acEntries, oldestPath)
 	}
+}
 
-	handle, err := openArchiveHandle(archivePath)
-	if err != nil {
-		return nil, err
-	}
-
-	files := handle.Files()
-	indexMap := make(map[string]archiveFile, len(files))
-	for _, file := range files {
-		if file.IsDir() {
-			continue
+// EvictArchive removes an archive from the handle cache and closes it once idle.
+// Call before overwriting an archive on disk (prevents Windows sharing violations).
+func EvictArchive(archivePath string) {
+	cleanPath := filepath.Clean(archivePath)
+	acMutex.Lock()
+	defer acMutex.Unlock()
+	for p, entry := range acEntries {
+		if filepath.Clean(p) == cleanPath {
+			if entry.refs == 0 {
+				_ = entry.handle.Close()
+			}
+			delete(acEntries, p)
 		}
-		if normalized, err := normalizeArchiveEntryPath(file.Name()); err == nil {
-			indexMap[normalized] = file
+	}
+}
+
+// CloseArchiveCache evicts all cached archive handles and closes any idle ones.
+func CloseArchiveCache() {
+	acMutex.Lock()
+	defer acMutex.Unlock()
+	for p, entry := range acEntries {
+		if entry.refs == 0 {
+			_ = entry.handle.Close()
 		}
+		delete(acEntries, p)
+	}
+}
+
+func acquireArchive(archivePath string) (*archiveCacheEntry, error) {
+	for attempt := 0; attempt < 3; attempt++ {
+		info, err := os.Stat(archivePath)
+		if err != nil {
+			return nil, err
+		}
+		modTime := info.ModTime()
+
+		acMutex.Lock()
+		if entry, ok := acEntries[archivePath]; ok {
+			if entry.modTime.Equal(modTime) {
+				entry.refs++
+				entry.lastUse = time.Now()
+				acMutex.Unlock()
+				return entry, nil
+			}
+			// File modified: remove stale entry from cache map
+			if entry.refs == 0 {
+				_ = entry.handle.Close()
+			}
+			delete(acEntries, archivePath)
+		}
+		acMutex.Unlock()
+
+		flightKey := fmt.Sprintf("%s:%d", archivePath, modTime.UnixNano())
+		val, err, _ := acFlight.Do(flightKey, func() (any, error) {
+			handle, openErr := openArchiveHandle(archivePath)
+			if openErr != nil {
+				return nil, openErr
+			}
+
+			files := handle.Files()
+			indexMap := make(map[string]archiveFile, len(files))
+			for _, file := range files {
+				if file.IsDir() {
+					continue
+				}
+				if normalized, normErr := normalizeArchiveEntryPath(file.Name()); normErr == nil {
+					indexMap[normalized] = file
+				}
+			}
+
+			newEntry := &archiveCacheEntry{
+				path:     archivePath,
+				handle:   handle,
+				indexMap: indexMap,
+				refs:     0,
+				lastUse:  time.Now(),
+				modTime:  modTime,
+			}
+
+			acMutex.Lock()
+			defer acMutex.Unlock()
+
+			if existing, ok := acEntries[archivePath]; ok && existing.modTime.Equal(modTime) {
+				_ = handle.Close()
+				return existing, nil
+			}
+			if existing, ok := acEntries[archivePath]; ok {
+				if existing.refs == 0 {
+					_ = existing.handle.Close()
+				}
+				delete(acEntries, archivePath)
+			}
+			evictIdleArchiveLocked(2)
+			acEntries[archivePath] = newEntry
+			return newEntry, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		entry := val.(*archiveCacheEntry)
+		acMutex.Lock()
+		if current, ok := acEntries[archivePath]; ok && current == entry {
+			entry.refs++
+			entry.lastUse = time.Now()
+			acMutex.Unlock()
+			return entry, nil
+		}
+		acMutex.Unlock()
 	}
 
-	entry := &archiveCacheEntry{
-		path:     archivePath,
-		handle:   handle,
-		indexMap: indexMap,
-		refs:     1,
-		lastUse:  time.Now(),
-		modTime:  modTime,
-	}
-	acEntries[archivePath] = entry
-	return entry, nil
+	return nil, fmt.Errorf("failed to acquire archive after retries: %s", archivePath)
 }
 
 func releaseArchive(entry *archiveCacheEntry) {
@@ -1307,26 +1422,9 @@ func releaseArchive(entry *archiveCacheEntry) {
 	if entry.refs == 0 {
 		if current, ok := acEntries[entry.path]; !ok || current != entry {
 			// It was evicted or replaced while in use; close it now.
-			entry.handle.Close()
+			_ = entry.handle.Close()
 		} else {
-			for len(acEntries) > 3 {
-				var oldestPath string
-				var oldestTime time.Time
-				for p, e := range acEntries {
-					if e.refs == 0 {
-						if oldestPath == "" || e.lastUse.Before(oldestTime) {
-							oldestPath = p
-							oldestTime = e.lastUse
-						}
-					}
-				}
-				if oldestPath != "" {
-					acEntries[oldestPath].handle.Close()
-					delete(acEntries, oldestPath)
-				} else {
-					break
-				}
-			}
+			evictIdleArchiveLocked(3)
 		}
 	}
 }
@@ -1357,7 +1455,7 @@ func readDirectoryPages(outputRoot string, sourceID string, chapterDir string, m
 	sort.SliceStable(entries, func(i, j int) bool {
 		return naturalLess(entries[i].Name(), entries[j].Name())
 	})
-	for index, entry := range entries {
+	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
@@ -1367,7 +1465,7 @@ func readDirectoryPages(outputRoot string, sourceID string, chapterDir string, m
 			continue
 		}
 		sourceURL := baseSourceURL + url.PathEscape(entry.Name())
-		pages = append(pages, buildReaderPage(metadata, index, entry.Name(), sourceURL))
+		pages = append(pages, buildReaderPage(metadata, len(pages), entry.Name(), sourceURL))
 	}
 
 	return pages, nil
@@ -1436,7 +1534,7 @@ func resolveChapterMetadata(baseName string, info ComicInfo, hasInfo bool) chapt
 		metadata.title = info.Title
 	}
 	metadata.group = strings.TrimSpace(info.ScanInformation)
-	metadata.web = strings.TrimSpace(info.Web)
+	metadata.sourceURL = strings.TrimSpace(info.Web)
 	metadata.notes = strings.TrimSpace(info.Notes)
 	return metadata
 }
@@ -1482,8 +1580,8 @@ func resolveMultiSourceArchiveAssetRequest(sourcesMap map[string]string, default
 		return "", "", fmt.Errorf("decode archive entry: %w", err)
 	}
 
-	archivePath, err := resolveWithinRoot(root, filepath.FromSlash(archiveRelativePath))
-	if err == nil && isSupportedArchivePath(archivePath) {
+	archivePath, err := resolveArchivePathForRoot(root, archiveRelativePath)
+	if err == nil && IsSupportedArchivePath(archivePath) {
 		if info, statErr := os.Stat(archivePath); statErr == nil && !info.IsDir() {
 			normalizedEntryPath, nErr := normalizeArchiveEntryPath(entryPath)
 			if nErr == nil && !shouldIgnoreArchiveEntry(normalizedEntryPath) && isSupportedImagePath(normalizedEntryPath) {
@@ -1497,7 +1595,7 @@ func resolveMultiSourceArchiveAssetRequest(sourcesMap map[string]string, default
 		if srcPath == root || srcPath == "" {
 			continue
 		}
-		if cand, cErr := resolveWithinRoot(srcPath, filepath.FromSlash(archiveRelativePath)); cErr == nil && isSupportedArchivePath(cand) {
+		if cand, cErr := resolveArchivePathForRoot(srcPath, archiveRelativePath); cErr == nil && IsSupportedArchivePath(cand) {
 			if info, statErr := os.Stat(cand); statErr == nil && !info.IsDir() {
 				normalizedEntryPath, nErr := normalizeArchiveEntryPath(entryPath)
 				if nErr == nil && !shouldIgnoreArchiveEntry(normalizedEntryPath) && isSupportedImagePath(normalizedEntryPath) {
@@ -1510,7 +1608,7 @@ func resolveMultiSourceArchiveAssetRequest(sourcesMap map[string]string, default
 	if err != nil {
 		return "", "", err
 	}
-	if !isSupportedArchivePath(archivePath) {
+	if !IsSupportedArchivePath(archivePath) {
 		return "", "", fmt.Errorf("unsupported archive extension: %s", archivePath)
 	}
 
@@ -1657,7 +1755,7 @@ func relativePathWithinRoot(root string, targetPath string) (string, error) {
 	}
 
 	relativePath = filepath.ToSlash(relativePath)
-	if relativePath == "." || strings.HasPrefix(relativePath, "../") || strings.Contains(relativePath, "\x00") {
+	if relativePath == "." || relativePath == ".." || strings.HasPrefix(relativePath, "../") || strings.Contains(relativePath, "\x00") {
 		return "", fmt.Errorf("illegal asset relative path: %s", relativePath)
 	}
 
@@ -1805,19 +1903,6 @@ func chapterLess(left chapterSource, right chapterSource) bool {
 	return naturalLess(left.localPath, right.localPath)
 }
 
-func readerChapterLess(left, right contracts.ReaderChapter) bool {
-	if left.Number != right.Number {
-		return left.Number < right.Number
-	}
-	if left.Title != right.Title {
-		return naturalLess(left.Title, right.Title)
-	}
-	if left.ID != right.ID {
-		return naturalLess(left.ID, right.ID)
-	}
-	return naturalLess(left.LocalPath, right.LocalPath)
-}
-
 func naturalLess(left string, right string) bool {
 	leftIndex := 0
 	rightIndex := 0
@@ -1906,16 +1991,6 @@ func resolveChapterDescriptors(dirPath string) ([]chapterSourceDescriptor, error
 		}}, nil
 	}
 
-	// Preserve directories with ComicInfo.xml as chapters even when
-	// images live in child folders.
-	if _, err := os.Stat(filepath.Join(dirPath, "ComicInfo.xml")); err == nil {
-		return []chapterSourceDescriptor{{
-			kind: chapterSourceDirectory,
-			path: dirPath,
-			name: filepath.Base(dirPath),
-		}}, nil
-	}
-
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
 		return nil, err
@@ -1933,7 +2008,7 @@ func resolveChapterDescriptors(dirPath string) ([]chapterSourceDescriptor, error
 				return nil, err
 			}
 			descriptors = append(descriptors, subDescriptors...)
-		case isSupportedArchivePath(entry.Name()):
+		case IsSupportedArchivePath(entry.Name()):
 			descriptors = append(descriptors, chapterSourceDescriptor{
 				kind: chapterSourceArchive,
 				path: filepath.Join(dirPath, entry.Name()),
@@ -1968,10 +2043,6 @@ func IsSupportedArchivePath(filePath string) bool {
 	default:
 		return false
 	}
-}
-
-func isSupportedArchivePath(filePath string) bool {
-	return IsSupportedArchivePath(filePath)
 }
 
 func contentTypeForImagePath(filePath string) string {
