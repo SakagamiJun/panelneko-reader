@@ -11,7 +11,7 @@ import {
 } from "@/components/reader-shared";
 import { appAdapter } from "@/lib/api";
 import { useHasTrafficLights } from "@/hooks/use-traffic-lights";
-import { cn } from "@/lib/utils";
+import { cn, isEditableTarget } from "@/lib/utils";
 import type {
   AppSettings,
   ReaderDirection,
@@ -23,53 +23,32 @@ import type {
 
 export type ReaderMode = "scroll" | "paged";
 
-export type ReaderJumpRequest =
-  | {
-      requestID: number;
-      target: "chapter";
-      chapterID: string;
-    }
-  | {
-      requestID: number;
-      target: "page";
-      page: number;
-    };
-
 interface ReaderControllerProps {
-  jumpRequest?: ReaderJumpRequest | null;
   manifest: ReaderManifest;
   mode: ReaderMode;
   onModeChange?: (mode: ReaderMode) => void;
-  onChapterChange?: (chapterID: string, chapterTitle: string) => void;
   settings: AppSettings;
   onUpdateSettings?: (patch: Partial<AppSettings>) => void;
   onExitReader?: () => void;
   onOpenFullSettings?: () => void;
 }
 
-function resolveJumpTargetIndex(jumpRequest: ReaderJumpRequest, pages: FlatReaderPage[]) {
-  if (jumpRequest.target === "chapter") {
-    return pages.findIndex((page) => page.chapterID === jumpRequest.chapterID);
-  }
-
-  return clampIndex(jumpRequest.page - 1, pages.length);
-}
-
 export function ReaderController({
-  jumpRequest = null,
   manifest,
   mode,
   onModeChange,
-  onChapterChange,
   settings,
   onUpdateSettings,
   onExitReader,
   onOpenFullSettings,
 }: ReaderControllerProps) {
   const { t } = useTranslation();
-  const handledJumpRequestIDRef = useRef<number | null>(null);
-  const lastSavedPageRef = useRef<number | null>(null);
+  const lastSavedRef = useRef<{ mangaID: string; page: number } | null>(null);
+  const pendingProgressRef = useRef<{ mangaID: string; chapterID: string; page: number } | null>(
+    null
+  );
   const metricRequestGenerationRef = useRef(0);
+  const activeMetricImagesRef = useRef<Set<HTMLImageElement>>(new Set());
   const navigationRequestIDRef = useRef(0);
   const previousModeRef = useRef(mode);
   const requestedMetricIDsRef = useRef<Set<string>>(new Set());
@@ -80,39 +59,64 @@ export function ReaderController({
 
   const [metrics, setMetrics] = useState<Record<string, PageMetric>>({});
   const [currentIndex, setCurrentIndex] = useState(0);
+  const currentIndexRef = useRef(0);
+  currentIndexRef.current = currentIndex;
+
   const [navigationRequest, setNavigationRequest] = useState<ReaderNavigationRequest | null>(null);
   const [restoreReady, setRestoreReady] = useState(false);
+  const [rotation, setRotation] = useState<number>(0);
   const hasTrafficLights = useHasTrafficLights();
 
-  // Reader preference state
-  const [direction, setDirection] = useState<ReaderDirection>(settings.readerDirection || "rtl");
-  const [spreadMode, setSpreadMode] = useState<ReaderSpreadMode>(settings.readerSpreadMode || "auto");
-  const [coverSolo, setCoverSolo] = useState<boolean>(settings.readerCoverSolo !== false);
-  const [fitMode, setFitMode] = useState<ReaderFitMode>(settings.readerFitMode || "contain");
-  const [filter, setFilter] = useState<ReaderFilter>(settings.readerFilter || "none");
-  const [rotation, setRotation] = useState<number>(0);
+  // Derive reader preferences directly from settings so SettingsDialog changes take effect immediately
+  const direction: ReaderDirection = settings.readerDirection || "rtl";
+  const spreadMode: ReaderSpreadMode = settings.readerSpreadMode || "auto";
+  const coverSolo = settings.readerCoverSolo !== false;
+  const fitMode: ReaderFitMode = settings.readerFitMode || "contain";
+  const filter: ReaderFilter = settings.readerFilter || "none";
 
   // HUD state
   const [hudVisible, setHudVisible] = useState(true);
   const [menuLocked, setMenuLocked] = useState(false);
   const hudTimerRef = useRef<number | null>(null);
+  const popoverOpenRef = useRef(false);
 
-  const resetHudTimer = useCallback(() => {
+  const clearHudTimer = useCallback(() => {
     if (hudTimerRef.current) {
       window.clearTimeout(hudTimerRef.current);
+      hudTimerRef.current = null;
+    }
+  }, []);
+
+  const resetHudTimer = useCallback(() => {
+    clearHudTimer();
+    if (popoverOpenRef.current) {
+      return;
     }
     hudTimerRef.current = window.setTimeout(() => {
-      setHudVisible(false);
+      if (!popoverOpenRef.current) {
+        setHudVisible(false);
+      }
     }, 3500);
-  }, []);
+  }, [clearHudTimer]);
+
+  const handlePopoverOpenChange = useCallback(
+    (open: boolean) => {
+      popoverOpenRef.current = open;
+      if (open) {
+        clearHudTimer();
+        setHudVisible(true);
+      } else if (!menuLocked) {
+        resetHudTimer();
+      }
+    },
+    [clearHudTimer, menuLocked, resetHudTimer]
+  );
 
   useEffect(() => {
     setHudVisible(true);
     resetHudTimer();
-    return () => {
-      if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
-    };
-  }, [resetHudTimer]);
+    return clearHudTimer;
+  }, [clearHudTimer, resetHudTimer]);
 
   const handleMouseMove = (e: React.MouseEvent) => {
     if (menuLocked) {
@@ -128,9 +132,7 @@ export function ReaderController({
     setMenuLocked((prev) => {
       const next = !prev;
       if (next) {
-        if (hudTimerRef.current) {
-          window.clearTimeout(hudTimerRef.current);
-        }
+        clearHudTimer();
         setHudVisible(false);
       } else {
         setHudVisible(true);
@@ -138,7 +140,7 @@ export function ReaderController({
       }
       return next;
     });
-  }, [resetHudTimer]);
+  }, [clearHudTimer, resetHudTimer]);
 
   const toggleHUD = useCallback(() => {
     if (menuLocked) {
@@ -151,20 +153,16 @@ export function ReaderController({
       const next = !prev;
       if (next) {
         resetHudTimer();
-      } else if (hudTimerRef.current) {
-        window.clearTimeout(hudTimerRef.current);
+      } else {
+        clearHudTimer();
       }
       return next;
     });
-  }, [menuLocked, resetHudTimer]);
+  }, [clearHudTimer, menuLocked, resetHudTimer]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "SELECT" ||
-        document.activeElement?.tagName === "TEXTAREA"
-      ) {
+      if (isEditableTarget(document.activeElement)) {
         return;
       }
       const s = settings.shortcuts || {};
@@ -190,8 +188,8 @@ export function ReaderController({
 
   const pages = useMemo<FlatReaderPage[]>(() => {
     let globalIndex = 0;
-    return manifest.chapters.flatMap((chapter) =>
-      chapter.pages.map((page) => {
+    return (manifest.chapters ?? []).flatMap((chapter) =>
+      (chapter.pages ?? []).map((page) => {
         const item: FlatReaderPage = {
           ...page,
           globalIndex,
@@ -235,6 +233,15 @@ export function ReaderController({
     });
   }, []);
 
+  const abortMetricImages = useCallback(() => {
+    for (const img of activeMetricImagesRef.current) {
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+    }
+    activeMetricImagesRef.current.clear();
+  }, []);
+
   const requestMetric = useCallback(
     (page: FlatReaderPage | undefined) => {
       if (!page || requestedMetricIDsRef.current.has(page.id)) {
@@ -245,11 +252,12 @@ export function ReaderController({
       requestedMetricIDsRef.current.add(page.id);
 
       const image = new Image();
-      image.src = page.sourceURL;
+      activeMetricImagesRef.current.add(image);
       const releaseImage = () => {
+        activeMetricImagesRef.current.delete(image);
         image.onload = null;
         image.onerror = null;
-        image.src = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
+        image.src = "";
       };
 
       image.onload = () => {
@@ -270,22 +278,62 @@ export function ReaderController({
 
         onMetricMeasured(page.id, 1, 1);
       };
+      image.src = page.sourceURL;
     },
     [onMetricMeasured]
   );
 
+  const flushPendingProgress = useCallback(() => {
+    const pending = pendingProgressRef.current;
+    if (!pending) {
+      return;
+    }
+    pendingProgressRef.current = null;
+    if (
+      lastSavedRef.current &&
+      lastSavedRef.current.mangaID === pending.mangaID &&
+      lastSavedRef.current.page === pending.page
+    ) {
+      return;
+    }
+    lastSavedRef.current = { mangaID: pending.mangaID, page: pending.page };
+    void appAdapter
+      .updateReaderProgress({
+        mangaID: pending.mangaID,
+        chapterID: pending.chapterID,
+        page: pending.page,
+        updatedAt: "",
+      })
+      .catch((err) => {
+        console.warn("Failed to persist reader progress:", err);
+      });
+  }, []);
+
+  // Flush any pending debounced progress on manga switch or unmount
+  useEffect(() => {
+    return () => {
+      flushPendingProgress();
+    };
+  }, [manifest.mangaID, flushPendingProgress]);
+
+  // Reset reader state only when opening a different manga (NOT when toggling paged/scroll mode)
   useEffect(() => {
     metricRequestGenerationRef.current += 1;
     requestedMetricIDsRef.current = new Set();
-    handledJumpRequestIDRef.current = null;
-    lastSavedPageRef.current = null;
-    previousModeRef.current = mode;
+    abortMetricImages();
+    lastSavedRef.current = null;
+    pendingProgressRef.current = null;
 
     setMetrics({});
     setCurrentIndex(0);
     setNavigationRequest(null);
     setRestoreReady(false);
-  }, [manifest.mangaID, mode]);
+    setRotation(0);
+
+    return () => {
+      abortMetricImages();
+    };
+  }, [abortMetricImages, manifest.mangaID]);
 
   useEffect(() => {
     if (pages.length === 0) {
@@ -310,14 +358,15 @@ export function ReaderController({
 
         if (progress.page > 0) {
           const targetIndex = clampIndex(progress.page - 1, pages.length);
-          lastSavedPageRef.current = targetIndex + 1;
+          lastSavedRef.current = { mangaID: manifest.mangaID, page: targetIndex + 1 };
           setCurrentIndex(targetIndex);
           setNavigationRequest(nextNavigationRequest(targetIndex, "restore"));
         }
 
         setRestoreReady(true);
       })
-      .catch(() => {
+      .catch((err) => {
+        console.warn("Failed to restore reader progress:", err);
         if (!cancelled) {
           setRestoreReady(true);
         }
@@ -329,31 +378,17 @@ export function ReaderController({
   }, [manifest.mangaID, nextNavigationRequest, pages.length, settings.autoRestoreReaderProgress]);
 
   useEffect(() => {
-    if (previousModeRef.current === mode || pages.length === 0) {
-      previousModeRef.current = mode;
+    if (previousModeRef.current === mode) {
       return;
     }
 
     previousModeRef.current = mode;
-    setNavigationRequest(nextNavigationRequest(currentIndex, "sync"));
-  }, [currentIndex, mode, nextNavigationRequest, pages.length]);
-
-  useEffect(() => {
-    if (!jumpRequest || pages.length === 0 || handledJumpRequestIDRef.current === jumpRequest.requestID) {
+    if (pages.length === 0) {
       return;
     }
 
-    handledJumpRequestIDRef.current = jumpRequest.requestID;
-
-    const targetIndex = resolveJumpTargetIndex(jumpRequest, pages);
-
-    if (targetIndex < 0) {
-      return;
-    }
-
-    setCurrentIndex(targetIndex);
-    setNavigationRequest(nextNavigationRequest(targetIndex, mode === "scroll" ? "sync" : "jump"));
-  }, [jumpRequest, mode, nextNavigationRequest, pages]);
+    setNavigationRequest(nextNavigationRequest(currentIndexRef.current, "sync"));
+  }, [mode, nextNavigationRequest, pages.length]);
 
   useEffect(() => {
     const start = Math.max(0, currentIndex - cacheRadius);
@@ -364,46 +399,42 @@ export function ReaderController({
     }
   }, [cacheRadius, currentIndex, pages, requestMetric]);
 
-  const onChapterChangeRef = useRef(onChapterChange);
-  useEffect(() => {
-    onChapterChangeRef.current = onChapterChange;
-  }, [onChapterChange]);
-
   const activePage = pages[clampIndex(currentIndex, pages.length)];
 
   useEffect(() => {
-    if (pages.length === 0) return;
-    if (activePage) {
-      onChapterChangeRef.current?.(activePage.chapterID, activePage.chapterTitle);
-    }
-  }, [activePage, pages]);
-
-  useEffect(() => {
-    if (!restoreReady || pages.length === 0) {
+    if (!restoreReady || pages.length === 0 || !activePage) {
       return;
     }
 
-    if (!activePage || lastSavedPageRef.current === activePage.globalPage) {
+    if (
+      lastSavedRef.current &&
+      lastSavedRef.current.mangaID === manifest.mangaID &&
+      lastSavedRef.current.page === activePage.globalPage
+    ) {
+      pendingProgressRef.current = null;
       return;
     }
+
+    pendingProgressRef.current = {
+      mangaID: manifest.mangaID,
+      chapterID: activePage.chapterID,
+      page: activePage.globalPage,
+    };
 
     const timer = window.setTimeout(() => {
-      lastSavedPageRef.current = activePage.globalPage;
-      void appAdapter.updateReaderProgress({
-        mangaID: manifest.mangaID,
-        chapterID: activePage.chapterID,
-        page: activePage.globalPage,
-        updatedAt: "",
-      });
+      flushPendingProgress();
     }, 300);
 
     return () => window.clearTimeout(timer);
-  }, [activePage, manifest.mangaID, pages, restoreReady]);
+  }, [activePage, flushPendingProgress, manifest.mangaID, pages.length, restoreReady]);
 
-  const handleCurrentIndexChange = (nextIndex: number) => {
-    const clampedIndex = clampIndex(nextIndex, pages.length);
-    setCurrentIndex((current) => (current === clampedIndex ? current : clampedIndex));
-  };
+  const handleCurrentIndexChange = useCallback(
+    (nextIndex: number) => {
+      const clampedIndex = clampIndex(nextIndex, pages.length);
+      setCurrentIndex((current) => (current === clampedIndex ? current : clampedIndex));
+    },
+    [pages.length]
+  );
 
   const handleSeekPage = (targetPageNumber: number) => {
     const targetIdx = clampIndex(targetPageNumber - 1, pages.length);
@@ -413,9 +444,10 @@ export function ReaderController({
 
   const handlePrevChapter = () => {
     if (!activePage) return;
-    const chapterIdx = manifest.chapters.findIndex((c) => c.id === activePage.chapterID);
+    const chapters = manifest.chapters ?? [];
+    const chapterIdx = chapters.findIndex((c) => c.id === activePage.chapterID);
     if (chapterIdx > 0) {
-      const prevChapter = manifest.chapters[chapterIdx - 1];
+      const prevChapter = chapters[chapterIdx - 1];
       const targetIndex = pages.findIndex((p) => p.chapterID === prevChapter.id);
       if (targetIndex !== -1) {
         setCurrentIndex(targetIndex);
@@ -426,9 +458,10 @@ export function ReaderController({
 
   const handleNextChapter = () => {
     if (!activePage) return;
-    const chapterIdx = manifest.chapters.findIndex((c) => c.id === activePage.chapterID);
-    if (chapterIdx !== -1 && chapterIdx + 1 < manifest.chapters.length) {
-      const nextChapter = manifest.chapters[chapterIdx + 1];
+    const chapters = manifest.chapters ?? [];
+    const chapterIdx = chapters.findIndex((c) => c.id === activePage.chapterID);
+    if (chapterIdx !== -1 && chapterIdx + 1 < chapters.length) {
+      const nextChapter = chapters[chapterIdx + 1];
       const targetIndex = pages.findIndex((p) => p.chapterID === nextChapter.id);
       if (targetIndex !== -1) {
         setCurrentIndex(targetIndex);
@@ -448,27 +481,22 @@ export function ReaderController({
   };
 
   const handleDirectionChange = (d: ReaderDirection) => {
-    setDirection(d);
     onUpdateSettings?.({ readerDirection: d });
   };
 
   const handleSpreadModeChange = (s: ReaderSpreadMode) => {
-    setSpreadMode(s);
     onUpdateSettings?.({ readerSpreadMode: s });
   };
 
   const handleCoverSoloChange = (solo: boolean) => {
-    setCoverSolo(solo);
     onUpdateSettings?.({ readerCoverSolo: solo });
   };
 
   const handleFitModeChange = (f: ReaderFitMode) => {
-    setFitMode(f);
     onUpdateSettings?.({ readerFitMode: f });
   };
 
   const handleFilterChange = (fl: ReaderFilter) => {
-    setFilter(fl);
     onUpdateSettings?.({ readerFilter: fl });
   };
 
@@ -558,9 +586,9 @@ export function ReaderController({
         onExitReader={onExitReader ?? (() => {})}
         onFilterChange={handleFilterChange}
         onFitModeChange={handleFitModeChange}
-        onHide={handleToggleLock}
         onModeChange={onModeChange ?? (() => {})}
         onNextChapter={handleNextChapter}
+        onPopoverOpenChange={handlePopoverOpenChange}
         onPrevChapter={handlePrevChapter}
         onRotate={handleRotate}
         onSeekPage={handleSeekPage}

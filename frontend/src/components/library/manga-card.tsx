@@ -1,4 +1,4 @@
-import { memo, useEffect, useState } from "react";
+import { memo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Bell, BookImage, Folder, FolderOpen, Folders, Pin } from "lucide-react";
 import type { LibraryManga } from "@/lib/contracts";
@@ -31,11 +31,9 @@ export const MangaCard = memo(function MangaCard({
   onToggleAutoFollow,
 }: MangaCardProps) {
   const { t } = useTranslation();
-  const [imageError, setImageError] = useState(false);
-
-  useEffect(() => {
-    setImageError(false);
-  }, [item.coverImageURL, item.id]);
+  const coverKey = `${item.id}:${item.coverImageURL ?? ""}`;
+  const [failedCoverKey, setFailedCoverKey] = useState<string | null>(null);
+  const imageError = failedCoverKey === coverKey;
 
   const handleOpen = () => {
     if (item.isCollection) {
@@ -72,7 +70,7 @@ export const MangaCard = memo(function MangaCard({
               decoding="async"
               loading="lazy"
               src={item.coverImageURL}
-              onError={() => setImageError(true)}
+              onError={() => setFailedCoverKey(coverKey)}
             />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-muted-foreground/60">
@@ -84,10 +82,20 @@ export const MangaCard = memo(function MangaCard({
             </div>
           )}
 
-          {/* Offline badge */}
-          {item.isAvailable === false && (
-            <div className="absolute top-2 left-2 z-10 flex items-center gap-1 rounded-md bg-danger/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm backdrop-blur-sm">
-              <span>{t("library.offlineBadge")}</span>
+          {/* Top-left badges (offline + pinned) */}
+          {(item.isAvailable === false || item.isPinned) && (
+            <div className="absolute top-2 left-2 z-10 flex items-center gap-1">
+              {item.isAvailable === false && (
+                <div className="flex items-center gap-1 rounded-md bg-danger/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow-sm backdrop-blur-sm">
+                  <span>{t("library.offlineBadge")}</span>
+                </div>
+              )}
+              {item.isPinned && (
+                <div className="flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-bold text-black shadow-sm backdrop-blur-sm">
+                  <Pin className="h-2.5 w-2.5 fill-black" />
+                  <span>{t("library.pinnedBadge")}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -96,19 +104,6 @@ export const MangaCard = memo(function MangaCard({
             <div className="absolute top-2 right-2 z-10 flex items-center gap-1 rounded-md bg-black/65 px-2 py-0.5 text-[10px] font-semibold text-white shadow-sm backdrop-blur-md border border-white/10">
               <Folder className="h-3 w-3" />
               <span>{t("library.collectionBadge")}</span>
-            </div>
-          )}
-
-          {/* Pinned bookmark tag */}
-          {item.isPinned && (
-            <div
-              className={cn(
-                "absolute top-2 z-10 flex items-center gap-1 rounded-md bg-amber-500/90 px-1.5 py-0.5 text-[10px] font-bold text-black shadow-sm backdrop-blur-sm",
-                item.isAvailable === false ? "left-12" : "left-2"
-              )}
-            >
-              <Pin className="h-2.5 w-2.5 fill-black" />
-              <span>{t("library.pinnedBadge")}</span>
             </div>
           )}
         </div>

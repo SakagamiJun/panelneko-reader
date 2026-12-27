@@ -5,6 +5,15 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+export function isEditableTarget(el: Element | null): boolean {
+  if (!el) return false;
+  const tagName = el.tagName;
+  if (tagName === "INPUT" || tagName === "SELECT" || tagName === "TEXTAREA") {
+    return true;
+  }
+  return (el as HTMLElement).isContentEditable === true;
+}
+
 export function formatBytesPerSecond(value: number) {
   if (!value || value <= 0) {
     return "0 B/s";

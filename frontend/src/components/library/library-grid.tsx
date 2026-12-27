@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import { BookImage, Globe, Loader2, Search } from "lucide-react";
@@ -89,7 +89,10 @@ export function LibraryGrid({
     fallbackOffset: number;
   } | null>(null);
 
-  const sourceMap = new Map((sources ?? []).map((s) => [s.id, s.name]));
+  const sourceMap = useMemo(
+    () => new Map((sources ?? []).map((s) => [s.id, s.name])),
+    [sources]
+  );
   const showSourceBadge = (sources?.length ?? 0) > 1;
 
   useEffect(() => {
@@ -113,6 +116,14 @@ export function LibraryGrid({
     initialOffset: initialScrollSnapshot?.scrollOffset ?? 0,
     initialMeasurementsCache: initialScrollSnapshot?.measurementsCache,
   });
+
+  const previousColumnsRef = useRef(columns);
+  useLayoutEffect(() => {
+    if (previousColumnsRef.current !== columns) {
+      previousColumnsRef.current = columns;
+      virtualizer.measure();
+    }
+  }, [columns, virtualizer]);
 
   useLayoutEffect(() => {
     const el = scrollRef.current;

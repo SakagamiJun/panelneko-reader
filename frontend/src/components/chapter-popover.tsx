@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { X, Search, Check } from "lucide-react";
@@ -30,14 +30,15 @@ export function ChapterPopover({
     }
   }, [chapters.length]);
 
-  const filteredChapters = chapters.filter((c) => {
-    if (!search.trim()) return true;
-    const query = search.toLowerCase();
-    return (
-      c.title.toLowerCase().includes(query) ||
-      (c.number > 0 && String(c.number).includes(query))
+  const filteredChapters = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return chapters;
+    return chapters.filter(
+      (c) =>
+        c.title.toLowerCase().includes(query) ||
+        (c.number > 0 && String(c.number).includes(query))
     );
-  });
+  }, [chapters, search]);
 
   const virtualizer = useVirtualizer({
     count: filteredChapters.length,
@@ -45,6 +46,18 @@ export function ChapterPopover({
     estimateSize: () => 48,
     overscan: 6,
   });
+
+  const scrolledToActiveRef = useRef(false);
+  useEffect(() => {
+    if (!scrollEl || scrolledToActiveRef.current || !activeChapterID) {
+      return;
+    }
+    const activeIndex = chapters.findIndex((c) => c.id === activeChapterID);
+    if (activeIndex >= 0) {
+      scrolledToActiveRef.current = true;
+      virtualizer.scrollToIndex(activeIndex, { align: "center" });
+    }
+  }, [activeChapterID, chapters, scrollEl, virtualizer]);
 
   return (
     <div
@@ -105,7 +118,7 @@ export function ChapterPopover({
                     className={cn(
                       "w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-left text-xs transition-colors border",
                       isActive
-                        ? "bg-accent/80 text-foreground font-medium border-border/80 shadow-xs"
+                        ? "bg-primary/12 text-foreground font-medium border-primary/30 shadow-xs"
                         : "border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/50"
                     )}
                   >

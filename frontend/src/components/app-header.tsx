@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   ArrowLeft,
@@ -35,6 +35,270 @@ import { isMacPlatform } from "@/lib/system";
 import { useHasTrafficLights } from "@/hooks/use-traffic-lights";
 import { cn } from "@/lib/utils";
 
+interface HeaderDownloadControlProps {
+  onOpenDownloadSettings?: () => void;
+  onPopoverOpen?: () => void;
+}
+
+const HeaderDownloadControl = memo(function HeaderDownloadControl({
+  onOpenDownloadSettings,
+  onPopoverOpen,
+}: HeaderDownloadControlProps) {
+  const { t } = useTranslation();
+  const downloadMenuRef = useRef<HTMLDivElement>(null);
+  const [isDownloadMenuOpen, setIsDownloadMenuOpen] = useState(false);
+
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgress>({
+    activeTasks: 0,
+    totalTasks: 0,
+    downloadedPages: 0,
+    totalPages: 0,
+    speedFormatted: "0 B/s",
+    bytesPerSec: 0,
+  });
+  const [downloadTasks, setDownloadTasks] = useState<DownloadTask[]>([]);
+  const [followedUpdateProgress, setFollowedUpdateProgress] =
+    useState<FollowedUpdateCheckProgress | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void appAdapter
+      .getDownloadProgress()
+      .then((prog) => {
+        if (!cancelled) setDownloadProgress(prog);
+      })
+      .catch((err) => {
+        console.warn("Failed to fetch download progress:", err);
+      });
+    const offProgress = appAdapter.subscribe(EVENTS.DOWNLOAD_PROGRESS, (payload) => {
+      if (!cancelled && payload && typeof payload === "object") {
+        setDownloadProgress(payload as DownloadProgress);
+      }
+    });
+    return () => {
+      cancelled = true;
+      offProgress();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDownloadMenuOpen) {
+      return;
+    }
+    let cancelled = false;
+    const loadTasks = () => {
+      void appAdapter
+        .getDownloadTasks()
+        .then((tasks) => {
+          if (!cancelled) setDownloadTasks(tasks);
+        })
+        .catch((err) => {
+          console.warn("Failed to fetch download tasks:", err);
+        });
+    };
+    loadTasks();
+    const offTasks = appAdapter.subscribe(EVENTS.DOWNLOAD_TASKS_UPDATED, (payload) => {
+      if (cancelled) return;
+      if (Array.isArray(payload)) {
+        setDownloadTasks(payload as DownloadTask[]);
+      } else {
+        loadTasks();
+      }
+    });
+    return () => {
+      cancelled = true;
+      offTasks();
+    };
+  }, [isDownloadMenuOpen]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void appAdapter
+      .getFollowedUpdateCheckStatus()
+      .then((status) => {
+        if (!cancelled) setFollowedUpdateProgress(status);
+      })
+      .catch((err) => {
+        console.warn("Failed to fetch followed update status:", err);
+      });
+    const offUpdateCheck = appAdapter.subscribe(
+      EVENTS.FOLLOWED_UPDATE_CHECK_PROGRESS,
+      (payload) => {
+        if (!cancelled && payload && typeof payload === "object") {
+          setFollowedUpdateProgress(payload as FollowedUpdateCheckProgress);
+        }
+      }
+    );
+    return () => {
+      cancelled = true;
+      offUpdateCheck();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDownloadMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (downloadMenuRef.current && !downloadMenuRef.current.contains(e.target as Node)) {
+        setIsDownloadMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setIsDownloadMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [isDownloadMenuOpen]);
+
+  const handlePauseTask = useCallback((id: string) => {
+    void appAdapter.pauseDownloadTask(id).catch((err) => {
+      console.warn("Failed to pause download task:", err);
+    });
+  }, []);
+
+  const handleResumeTask = useCallback(
+    (id: string) => {
+      const task = downloadTasks.find((item) => item.id === id);
+      const op =
+        task && (task.status === "failed" || task.status === "waiting_source")
+          ? appAdapter.retryDownloadTask(id)
+          : appAdapter.resumeDownloadTask(id);
+      void op.catch((err) => {
+        console.warn("Failed to resume/retry download task:", err);
+      });
+    },
+    [downloadTasks]
+  );
+
+  const handleCancelTask = useCallback((id: string) => {
+    void appAdapter.cancelDownloadTask(id).catch((err) => {
+      console.warn("Failed to cancel download task:", err);
+    });
+  }, []);
+
+  const handleClearCompleted = useCallback(() => {
+    void appAdapter
+      .clearCompletedDownloadTasks()
+      .then(() => appAdapter.getDownloadTasks())
+      .then(setDownloadTasks)
+      .catch((err) => {
+        console.warn("Failed to clear completed download tasks:", err);
+      });
+  }, []);
+
+  const handleCheckAllUpdates = useCallback(async () => {
+    const queuedCount = await appAdapter.checkAllFollowedUpdates();
+    const [tasks, prog] = await Promise.all([
+      appAdapter.getDownloadTasks(),
+      appAdapter.getDownloadProgress(),
+    ]);
+    setDownloadTasks(tasks);
+    setDownloadProgress(prog);
+    return queuedCount;
+  }, []);
+
+  const activeDownloadsCount =
+    downloadProgress.activeTasks ??
+    downloadTasks.filter((item) => item.status === "downloading" || item.status === "pending")
+      .length;
+  const isCheckingUpdates = Boolean(followedUpdateProgress?.checking);
+  const downloadButtonTitle = isCheckingUpdates
+    ? followedUpdateProgress && followedUpdateProgress.total > 0
+      ? `${t("downloader.checkingFollowedUpdates")} (${followedUpdateProgress.current}/${followedUpdateProgress.total})`
+      : t("downloader.checkingFollowedUpdates")
+    : t("downloader.managerTitle");
+
+  return (
+    <div ref={downloadMenuRef} className="relative shrink-0">
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        onClick={() => {
+          setIsDownloadMenuOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              onPopoverOpen?.();
+            }
+            return next;
+          });
+        }}
+        className={cn(
+          "relative h-7 px-2 text-xs gap-1.5 transition-colors border outline-none select-none cursor-pointer",
+          isDownloadMenuOpen
+            ? "bg-primary/10 text-primary border-primary/30 font-semibold shadow-xs"
+            : activeDownloadsCount > 0 || isCheckingUpdates
+            ? "border-primary/30 bg-primary/5 text-primary hover:bg-primary/10"
+            : "border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/60"
+        )}
+        title={downloadButtonTitle}
+        aria-label={t("downloader.managerTitle")}
+      >
+        <div className="relative flex items-center justify-center">
+          {activeDownloadsCount === 0 && isCheckingUpdates ? (
+            <RefreshCw className="h-3.5 w-3.5 text-primary animate-spin shrink-0" />
+          ) : (
+            <Download className="h-3.5 w-3.5" />
+          )}
+          {activeDownloadsCount > 0 && (
+            <span className="absolute -top-1 -right-1 flex h-2 w-2">
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75" />
+              <span className="relative inline-flex rounded-full h-2 w-2 bg-primary" />
+            </span>
+          )}
+        </div>
+        {activeDownloadsCount > 0 ? (
+          <div className="flex items-center gap-1 font-mono text-[11px] font-semibold text-primary">
+            <span>{activeDownloadsCount}</span>
+            {downloadProgress.speedFormatted ? (
+              <>
+                <span className="text-primary/40 font-normal">·</span>
+                <span className="text-[10px] tracking-tight">
+                  {downloadProgress.speedFormatted}
+                </span>
+              </>
+            ) : null}
+            {isCheckingUpdates && (
+              <RefreshCw className="h-2.5 w-2.5 ml-0.5 text-primary/80 animate-spin shrink-0" />
+            )}
+          </div>
+        ) : isCheckingUpdates ? (
+          <span className="font-mono text-[11px] font-semibold text-primary">
+            {followedUpdateProgress && followedUpdateProgress.total > 0
+              ? `${followedUpdateProgress.current}/${followedUpdateProgress.total}`
+              : t("downloader.checkingShort")}
+          </span>
+        ) : null}
+      </Button>
+
+      {isDownloadMenuOpen && (
+        <div className="absolute right-0 top-full mt-1.5 z-50 origin-top-right">
+          <DownloadPopover
+            tasks={downloadTasks}
+            progress={downloadProgress}
+            checkProgress={followedUpdateProgress}
+            onPauseTask={handlePauseTask}
+            onResumeTask={handleResumeTask}
+            onCancelTask={handleCancelTask}
+            onClearCompleted={handleClearCompleted}
+            onCheckAllUpdates={handleCheckAllUpdates}
+            onOpenSettings={() => {
+              setIsDownloadMenuOpen(false);
+              onOpenDownloadSettings?.();
+            }}
+            onClose={() => setIsDownloadMenuOpen(false)}
+          />
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface AppHeaderProps {
   selectedCollectionPath: string | null;
   currentCollection?: LibraryManga | null;
@@ -61,14 +325,6 @@ interface AppHeaderProps {
   onSelectLocalManga?: (id: string) => void;
   onOpenOnlineSearch?: (source: "copymanga" | "klz9", query: string) => void;
   onOpenSettingsTab?: (tab: "general" | "sources" | "downloads" | "reader" | "shortcuts" | "about") => void;
-  downloadTasks?: DownloadTask[];
-  downloadProgress?: DownloadProgress;
-  onPauseTask?: (id: string) => void;
-  onResumeTask?: (id: string) => void;
-  onCancelTask?: (id: string) => void;
-  onClearCompleted?: () => void;
-  onCheckAllUpdates?: () => Promise<number | void>;
-  followedUpdateProgress?: FollowedUpdateCheckProgress | null;
 }
 
 export function AppHeader({
@@ -97,125 +353,21 @@ export function AppHeader({
   onSelectLocalManga,
   onOpenOnlineSearch,
   onOpenSettingsTab,
-  downloadTasks: propDownloadTasks,
-  downloadProgress: propDownloadProgress,
-  followedUpdateProgress: propFollowedUpdateProgress,
-  onPauseTask,
-  onResumeTask,
-  onCancelTask,
-  onClearCompleted,
-  onCheckAllUpdates,
 }: AppHeaderProps) {
   const { t } = useTranslation();
   const searchInputRef = useRef<HTMLInputElement>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
   const sourceMenuRef = useRef<HTMLDivElement>(null);
   const offlineMenuRef = useRef<HTMLDivElement>(null);
-  const downloadMenuRef = useRef<HTMLDivElement>(null);
   const [isSearchFocused, setIsSearchFocused] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const [isSourceMenuOpen, setIsSourceMenuOpen] = useState(false);
   const [isOfflineMenuOpen, setIsOfflineMenuOpen] = useState(false);
-  const [isDownloadMenuOpen, setIsDownloadMenuOpen] = useState(false);
   const isMac = isMacPlatform();
   const hasTrafficLights = useHasTrafficLights();
 
-  const [internalDownloadProgress, setInternalDownloadProgress] = useState<DownloadProgress>({
-    activeTasks: 0,
-    totalTasks: 0,
-    downloadedPages: 0,
-    totalPages: 0,
-    speedFormatted: "0 B/s",
-    bytesPerSec: 0,
-  });
-  const [internalDownloadTasks, setInternalDownloadTasks] = useState<DownloadTask[]>([]);
-  const [internalFollowedUpdateProgress, setInternalFollowedUpdateProgress] =
-    useState<FollowedUpdateCheckProgress | null>(null);
-
-  useEffect(() => {
-    if (propDownloadProgress === undefined) {
-      void appAdapter.getDownloadProgress().then(setInternalDownloadProgress).catch(() => {});
-      const offProgress = appAdapter.subscribe(EVENTS.DOWNLOAD_PROGRESS, (payload) => {
-        if (payload && typeof payload === "object") {
-          setInternalDownloadProgress(payload as DownloadProgress);
-        }
-      });
-      return offProgress;
-    }
-  }, [propDownloadProgress]);
-
-  useEffect(() => {
-    if (propDownloadTasks !== undefined || !isDownloadMenuOpen) {
-      return;
-    }
-    void appAdapter.getDownloadTasks().then(setInternalDownloadTasks).catch(() => {});
-    const offTasks = appAdapter.subscribe(EVENTS.DOWNLOAD_TASKS_UPDATED, (payload) => {
-      if (Array.isArray(payload)) {
-        setInternalDownloadTasks(payload as DownloadTask[]);
-      } else {
-        void appAdapter.getDownloadTasks().then(setInternalDownloadTasks).catch(() => {});
-      }
-    });
-    return offTasks;
-  }, [propDownloadTasks, isDownloadMenuOpen]);
-
-  useEffect(() => {
-    if (propFollowedUpdateProgress === undefined) {
-      void appAdapter.getFollowedUpdateCheckStatus().then(setInternalFollowedUpdateProgress).catch(() => {});
-      const offUpdateCheck = appAdapter.subscribe(EVENTS.FOLLOWED_UPDATE_CHECK_PROGRESS, (payload) => {
-        if (payload && typeof payload === "object") {
-          setInternalFollowedUpdateProgress(payload as FollowedUpdateCheckProgress);
-        }
-      });
-      return offUpdateCheck;
-    }
-  }, [propFollowedUpdateProgress]);
-
-  const downloadProgress = propDownloadProgress ?? internalDownloadProgress;
-  const downloadTasks = propDownloadTasks ?? internalDownloadTasks;
-  const followedUpdateProgress = propFollowedUpdateProgress ?? internalFollowedUpdateProgress;
-
-  const handlePauseTask = onPauseTask ?? ((id: string) => void appAdapter.pauseDownloadTask(id));
-  const handleResumeTask =
-    onResumeTask ??
-    ((id: string) => {
-      const task = downloadTasks.find((t) => t.id === id);
-      if (task && (task.status === "failed" || task.status === "waiting_source")) {
-        void appAdapter.retryDownloadTask(id);
-      } else {
-        void appAdapter.resumeDownloadTask(id);
-      }
-    });
-  const handleCancelTask = onCancelTask ?? ((id: string) => void appAdapter.cancelDownloadTask(id));
-  const handleClearCompleted =
-    onClearCompleted ??
-    (() => {
-      void appAdapter.clearCompletedDownloadTasks().then(() => {
-        void appAdapter.getDownloadTasks().then(setInternalDownloadTasks);
-      });
-    });
-  const handleCheckAllUpdates =
-    onCheckAllUpdates ??
-    (async () => {
-      const queuedCount = await appAdapter.checkAllFollowedUpdates();
-      const tasks = await appAdapter.getDownloadTasks();
-      setInternalDownloadTasks(tasks);
-      const prog = await appAdapter.getDownloadProgress();
-      setInternalDownloadProgress(prog);
-      return queuedCount;
-    });
-
   const isAllSources = !selectedSourceId || selectedSourceId === "all";
   const activeSource = settings?.librarySources?.find((s) => s.id === selectedSourceId);
-  const activeDownloadsCount =
-    downloadProgress?.activeTasks ??
-    downloadTasks.filter((t) => t.status === "downloading" || t.status === "pending").length;
-  const isCheckingUpdates = Boolean(followedUpdateProgress?.checking);
-  const downloadButtonTitle = isCheckingUpdates
-    ? followedUpdateProgress && followedUpdateProgress.total > 0
-      ? `${t("downloader.checkingFollowedUpdates")} (${followedUpdateProgress.current}/${followedUpdateProgress.total})`
-      : t("downloader.checkingFollowedUpdates")
-    : t("downloader.managerTitle");
 
   const themeIcon =
     settings?.themeMode === "dark" ? (
@@ -242,25 +394,17 @@ export function AppHeader({
       ? "日"
       : "EN";
 
-  // Shortcut to focus search or clear on Esc
+  // Shortcut to focus search
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         searchInputRef.current?.focus();
       }
-      if (e.key === "Escape" && document.activeElement === searchInputRef.current) {
-        if (searchQuery) {
-          e.preventDefault();
-          onSearchChange("");
-        } else {
-          searchInputRef.current?.blur();
-        }
-      }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [searchQuery, onSearchChange]);
+  }, []);
 
   // Click outside or Escape to dismiss source dropdown popover
   useEffect(() => {
@@ -318,43 +462,19 @@ export function AppHeader({
     };
   }, [isSearchFocused]);
 
-  // Click outside or Escape to dismiss download dropdown popover
-  useEffect(() => {
-    if (!isDownloadMenuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
-      if (downloadMenuRef.current && !downloadMenuRef.current.contains(e.target as Node)) {
-        setIsDownloadMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setIsDownloadMenuOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleClickOutside);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [isDownloadMenuOpen]);
-
-  useEffect(() => {
-    setHighlightedIndex(-1);
-  }, [searchQuery]);
-
   const trimmedQuery = searchQuery.trim();
   const lowerQuery = trimmedQuery.toLowerCase();
 
-  const localMatches = trimmedQuery
-    ? localMangaItems
-        .filter((item) => {
-          const matchTitle = item.title.toLowerCase().includes(lowerQuery);
-          const matchPath = item.relativePath?.toLowerCase().includes(lowerQuery);
-          return matchTitle || matchPath;
-        })
-        .slice(0, 5)
-    : [];
+  const localMatches = useMemo(() => {
+    if (!trimmedQuery) return [];
+    return localMangaItems
+      .filter((item) => {
+        const matchTitle = item.title.toLowerCase().includes(lowerQuery);
+        const matchPath = item.relativePath?.toLowerCase().includes(lowerQuery);
+        return matchTitle || matchPath;
+      })
+      .slice(0, 5);
+  }, [localMangaItems, lowerQuery, trimmedQuery]);
 
   const copyMangaEnabled = Boolean(settings?.downloader?.enableCopyManga);
   const rawMangaEnabled = Boolean(settings?.downloader?.enableRawManga);
@@ -405,6 +525,19 @@ export function AppHeader({
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (isSearchFocused && trimmedQuery) {
+        setIsSearchFocused(false);
+      } else if (searchQuery) {
+        onSearchChange("");
+        setHighlightedIndex(-1);
+      } else {
+        searchInputRef.current?.blur();
+      }
+      return;
+    }
+
     if (!trimmedQuery || !isSearchFocused || actionableItems.length === 0) {
       return;
     }
@@ -419,11 +552,16 @@ export function AppHeader({
         e.preventDefault();
         handleSelectActionable(actionableItems[highlightedIndex]);
       }
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      setIsSearchFocused(false);
     }
   };
+
+  const handleOpenDownloadSettings = useCallback(() => {
+    onOpenSettingsTab?.("downloads");
+  }, [onOpenSettingsTab]);
+
+  const handleCloseSearchFocus = useCallback(() => {
+    setIsSearchFocused(false);
+  }, []);
 
   return (
     <header
@@ -756,6 +894,7 @@ export function AppHeader({
             onFocus={() => setIsSearchFocused(true)}
             onChange={(e) => {
               onSearchChange(e.target.value);
+              setHighlightedIndex(-1);
               setIsSearchFocused(true);
             }}
             onKeyDown={handleSearchKeyDown}
@@ -768,6 +907,7 @@ export function AppHeader({
                 type="button"
                 onClick={() => {
                   onSearchChange("");
+                  setHighlightedIndex(-1);
                   setIsSearchFocused(false);
                 }}
                 className="flex h-4 w-4 items-center justify-center rounded text-muted-foreground hover:text-foreground"
@@ -915,112 +1055,45 @@ export function AppHeader({
               )}
 
               {!copyMangaEnabled && !rawMangaEnabled && (
-                <div className="flex items-center justify-between px-2.5 py-1.5 text-xs text-muted-foreground/80">
-                  <span className="truncate text-[11px]">{t("downloader.onlineSearchDisabled")}</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onOpenSettingsTab?.("downloads");
-                      setIsSearchFocused(false);
-                    }}
-                    className="text-primary hover:underline font-medium text-[11px] shrink-0 ml-2 cursor-pointer"
-                  >
-                    {t("downloader.openSettings")}
-                  </button>
-                </div>
+                (() => {
+                  const actionIndex = localMatches.length;
+                  const isHighlighted = highlightedIndex === actionIndex;
+                  return (
+                    <div
+                      role="option"
+                      aria-selected={isHighlighted}
+                      className={cn(
+                        "flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs transition-colors",
+                        isHighlighted
+                          ? "bg-primary/10 text-primary font-medium"
+                          : "text-muted-foreground/80"
+                      )}
+                    >
+                      <span className="truncate text-[11px]">{t("downloader.onlineSearchDisabled")}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onOpenSettingsTab?.("downloads");
+                          setIsSearchFocused(false);
+                        }}
+                        className="text-primary hover:underline font-medium text-[11px] shrink-0 ml-2 cursor-pointer"
+                      >
+                        {t("downloader.openSettings")}
+                      </button>
+                    </div>
+                  );
+                })()
               )}
             </div>
           </div>
         )}
       </div>
 
-      {/* Download Manager Icon Button & Dropdown Popover */}
-      <div ref={downloadMenuRef} className="relative shrink-0">
-        <Button
-          type="button"
-          size="xs"
-          variant="ghost"
-          onClick={() => {
-            setIsDownloadMenuOpen((prev) => !prev);
-            setIsSearchFocused(false);
-          }}
-          className={cn(
-            "relative h-7 px-2 text-xs gap-1.5 transition-colors border outline-none select-none cursor-pointer",
-            isDownloadMenuOpen
-              ? "bg-primary/10 text-primary border-primary/30 font-semibold shadow-xs"
-              : activeDownloadsCount > 0
-              ? "border-primary/30 bg-primary/5 text-primary hover:bg-primary/10"
-              : isCheckingUpdates
-              ? "border-primary/30 bg-primary/5 text-primary hover:bg-primary/10"
-              : "border-transparent text-muted-foreground hover:text-foreground hover:bg-muted/60"
-          )}
-          title={downloadButtonTitle}
-          aria-label={t("downloader.managerTitle")}
-        >
-          <div className="relative flex items-center justify-center">
-            {activeDownloadsCount === 0 && isCheckingUpdates ? (
-              <RefreshCw className="h-3.5 w-3.5 text-primary animate-spin shrink-0" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
-            {activeDownloadsCount > 0 && (
-              <span className="absolute -top-1 -right-1 flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-primary opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-primary" />
-              </span>
-            )}
-          </div>
-          {activeDownloadsCount > 0 ? (
-            <div className="flex items-center gap-1 font-mono text-[11px] font-semibold text-primary">
-              <span>{activeDownloadsCount}</span>
-              {downloadProgress?.speedFormatted ? (
-                <>
-                  <span className="text-primary/40 font-normal">·</span>
-                  <span className="text-[10px] tracking-tight">{downloadProgress.speedFormatted}</span>
-                </>
-              ) : null}
-              {isCheckingUpdates && (
-                <RefreshCw className="h-2.5 w-2.5 ml-0.5 text-primary/80 animate-spin shrink-0" />
-              )}
-            </div>
-          ) : isCheckingUpdates ? (
-            <span className="font-mono text-[11px] font-semibold text-primary">
-              {followedUpdateProgress && followedUpdateProgress.total > 0
-                ? `${followedUpdateProgress.current}/${followedUpdateProgress.total}`
-                : t("downloader.checkingShort")}
-            </span>
-          ) : null}
-        </Button>
-
-        {isDownloadMenuOpen && (
-          <div className="absolute right-0 top-full mt-1.5 z-50 origin-top-right">
-            <DownloadPopover
-              tasks={downloadTasks}
-              progress={
-                downloadProgress ?? {
-                  activeTasks: 0,
-                  totalTasks: 0,
-                  downloadedPages: 0,
-                  totalPages: 0,
-                  speedFormatted: "",
-                  bytesPerSec: 0,
-                }
-              }
-              checkProgress={followedUpdateProgress}
-              onPauseTask={handlePauseTask}
-              onResumeTask={handleResumeTask}
-              onCancelTask={handleCancelTask}
-              onClearCompleted={handleClearCompleted}
-              onCheckAllUpdates={handleCheckAllUpdates}
-              onOpenSettings={() => {
-                setIsDownloadMenuOpen(false);
-                onOpenSettingsTab?.("downloads");
-              }}
-              onClose={() => setIsDownloadMenuOpen(false)}
-            />
-          </div>
-        )}
-      </div>
+      {/* Download Manager Icon Button & Dropdown Popover (isolated state) */}
+      <HeaderDownloadControl
+        onOpenDownloadSettings={handleOpenDownloadSettings}
+        onPopoverOpen={handleCloseSearchFocus}
+      />
     </div>
 
       {/* Right section: Theme, Language, Settings */}

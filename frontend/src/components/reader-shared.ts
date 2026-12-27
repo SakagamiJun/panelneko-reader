@@ -42,23 +42,36 @@ export function getFilterCSS(filter: ReaderFilter = "none") {
 }
 
 export function findPageIndexAtPosition(offsets: number[], heights: number[], position: number) {
-  if (offsets.length === 0) {
+  const count = offsets.length;
+  if (count === 0) {
     return 0;
   }
 
-  let matchIndex = 0;
-  for (let index = 0; index < offsets.length; index += 1) {
-    const start = offsets[index];
-    const end = start + heights[index];
-    if (position >= start && position <= end) {
-      return index;
-    }
-    if (position > end) {
-      matchIndex = index;
+  if (position <= offsets[0] + heights[0]) {
+    return 0;
+  }
+
+  const lastIndex = count - 1;
+  if (position > offsets[lastIndex] + heights[lastIndex]) {
+    return lastIndex;
+  }
+
+  let lo = 0;
+  let hi = lastIndex;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid] + heights[mid] < position) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
   }
 
-  return matchIndex;
+  if (position >= offsets[lo]) {
+    return lo;
+  }
+
+  return Math.max(0, lo - 1);
 }
 
 export interface ReaderSpread {

@@ -1,21 +1,21 @@
 import {
-  type WheelEvent,
   useEffect,
   useMemo,
   useRef,
   useState,
   useCallback,
 } from "react";
+import { useTranslation } from "react-i18next";
 import {
   type FlatReaderPage,
   type PageMetric,
   type ReaderNavigationRequest,
-  DEFAULT_ASPECT_RATIO,
   PAGE_PADDING,
   buildReaderSpreads,
   getFilterCSS,
   isNextSpreadOnLeft,
 } from "@/components/reader-shared";
+import { Button } from "@/components/ui/button";
 import type {
   ReaderDirection,
   ReaderFitMode,
@@ -23,7 +23,7 @@ import type {
   ReaderSpreadMode,
   ReaderSideClickMode,
 } from "@/lib/contracts";
-import { cn } from "@/lib/utils";
+import { cn, isEditableTarget } from "@/lib/utils";
 
 interface PagedReaderProps {
   currentIndex: number;
@@ -68,6 +68,7 @@ export function PagedReader({
   doubleClickZoom = false,
   cacheRadius = 3,
 }: PagedReaderProps) {
+  const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const spreadStageRef = useRef<HTMLDivElement | null>(null);
   const handledNavigationIDRef = useRef<number | null>(null);
@@ -75,11 +76,34 @@ export function PagedReader({
   const [viewportWidth, setViewportWidth] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(0);
   const [zoom, setZoom] = useState(1);
+  const zoomRef = useRef(1);
+  zoomRef.current = zoom;
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [failedPages, setFailedPages] = useState<Record<string, boolean>>({});
+  const [retryVersions, setRetryVersions] = useState<Record<string, number>>({});
+
   const isDraggingRef = useRef(false);
   const hasDraggedRef = useRef(false);
   const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
+  const clickTimerRef = useRef<number | null>(null);
+  const wheelAccumRef = useRef(0);
+  const lastWheelEventAtRef = useRef(0);
+  const lastWheelFlipAtRef = useRef(0);
+
+  const preloadedURLsRef = useRef<Set<string>>(new Set());
+  const activePrefetchRef = useRef<Map<string, HTMLImageElement>>(new Map());
+
+  const pagesSignature = pages.length > 0 ? `${pages[0].id}:${pages.length}` : "empty";
+
+  const clearClickTimer = useCallback(() => {
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearClickTimer, [clearClickTimer]);
 
   useEffect(() => {
     const element = containerRef.current;
@@ -98,7 +122,27 @@ export function PagedReader({
 
   useEffect(() => {
     handledNavigationIDRef.current = null;
-  }, [pages]);
+    setFailedPages({});
+    setRetryVersions({});
+    preloadedURLsRef.current.clear();
+    for (const img of activePrefetchRef.current.values()) {
+      img.onload = null;
+      img.onerror = null;
+      img.src = "";
+    }
+    activePrefetchRef.current.clear();
+  }, [pagesSignature]);
+
+  useEffect(() => {
+    return () => {
+      for (const img of activePrefetchRef.current.values()) {
+        img.onload = null;
+        img.onerror = null;
+        img.src = "";
+      }
+      activePrefetchRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     if (!navigationRequest || handledNavigationIDRef.current === navigationRequest.id) {
@@ -128,72 +172,78 @@ export function PagedReader({
   const currentSpreadIndex = pageToSpreadIndex[currentIndex] ?? 0;
   const currentSpread = spreads[currentSpreadIndex];
 
-  // Request dimensions for active spread pages
+  // Request dimensions for active spread pages (deduplicated by ReaderController)
   useEffect(() => {
     if (!currentSpread) return;
     for (const page of currentSpread.pages) {
       requestMetric(page);
     }
-    // Also request metrics for adjacent spreads based on cacheRadius
-    for (let i = 1; i <= cacheRadius; i++) {
-      const nextSpread = spreads[currentSpreadIndex + i];
-      if (nextSpread) {
-        for (const page of nextSpread.pages) requestMetric(page);
-      }
-      const prevSpread = spreads[currentSpreadIndex - i];
-      if (prevSpread) {
-        for (const page of prevSpread.pages) requestMetric(page);
-      }
-    }
-  }, [cacheRadius, currentSpread, currentSpreadIndex, requestMetric, spreads]);
+  }, [currentSpread, requestMetric]);
 
-  // Offscreen prefetch & predecode for smooth flipping and dimension discovery
+  // Bounded offscreen prefetch & predecode decoupled from `spreads`/`metrics` to avoid abort cascades
   useEffect(() => {
-    let isAborted = false;
-    const createdImages: HTMLImageElement[] = [];
-
-    const prefetchIndices: number[] = [];
-    for (let i = 1; i <= cacheRadius; i++) {
-      prefetchIndices.push(currentSpreadIndex + i);
-    }
-    const behindRadius = Math.max(1, Math.min(2, Math.floor(cacheRadius / 2)));
-    for (let i = 1; i <= behindRadius; i++) {
-      prefetchIndices.push(currentSpreadIndex - i);
+    if (pages.length === 0) {
+      return;
     }
 
-    for (const idx of prefetchIndices) {
-      const s = spreads[idx];
-      if (!s) continue;
+    const aheadCount = Math.min(Math.max(1, cacheRadius), 3) * 2;
+    const behindCount = 2;
+    const startIdx = Math.max(0, currentIndex - behindCount);
+    const endIdx = Math.min(pages.length - 1, currentIndex + aheadCount);
 
-      for (const p of s.pages) {
-        const img = new Image();
-        createdImages.push(img);
-
-        img.onload = () => {
-          if (!isAborted && img.naturalWidth && img.naturalHeight) {
-            onMetricMeasured(p.id, img.naturalWidth, img.naturalHeight);
-          }
-        };
-
-        img.src = p.sourceURL;
-
-        if (typeof img.decode === "function") {
-          img.decode().catch(() => {
-            // Ignore decode aborts/errors gracefully
-          });
-        }
-      }
+    const targetPages: FlatReaderPage[] = [];
+    const targetURLs = new Set<string>();
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      if (i === currentIndex) continue;
+      const page = pages[i];
+      if (!page) continue;
+      targetPages.push(page);
+      targetURLs.add(page.sourceURL);
     }
 
-    return () => {
-      isAborted = true;
-      for (const img of createdImages) {
+    // Abort only in-flight prefetches that moved outside the active window
+    for (const [url, img] of activePrefetchRef.current.entries()) {
+      if (!targetURLs.has(url)) {
         img.onload = null;
         img.onerror = null;
         img.src = "";
+        activePrefetchRef.current.delete(url);
       }
-    };
-  }, [cacheRadius, currentSpreadIndex, onMetricMeasured, spreads]);
+    }
+
+    // Keep preloaded URL set bounded
+    if (preloadedURLsRef.current.size > 64) {
+      preloadedURLsRef.current.clear();
+    }
+
+    for (const page of targetPages) {
+      const url = page.sourceURL;
+      if (preloadedURLsRef.current.has(url) || activePrefetchRef.current.has(url)) {
+        continue;
+      }
+
+      const img = new Image();
+      activePrefetchRef.current.set(url, img);
+
+      img.onload = () => {
+        activePrefetchRef.current.delete(url);
+        preloadedURLsRef.current.add(url);
+        if (img.naturalWidth && img.naturalHeight) {
+          onMetricMeasured(page.id, img.naturalWidth, img.naturalHeight);
+        }
+      };
+      img.onerror = () => {
+        activePrefetchRef.current.delete(url);
+      };
+
+      img.src = url;
+      if (typeof img.decode === "function") {
+        void img.decode().catch(() => {
+          // Expected when prefetch image is aborted on rapid navigation
+        });
+      }
+    }
+  }, [cacheRadius, currentIndex, onMetricMeasured, pages]);
 
   // Reset zoom and pan on spread change
   useEffect(() => {
@@ -209,6 +259,34 @@ export function PagedReader({
     window.addEventListener("mouseup", handleGlobalMouseUp);
     return () => window.removeEventListener("mouseup", handleGlobalMouseUp);
   }, []);
+
+  const getMaxPan = useCallback(
+    (currentZoom: number) => {
+      const container = containerRef.current;
+      const stage = spreadStageRef.current;
+      if (!container || !stage) {
+        return { maxPanX: 0, maxPanY: 0, overflows: false };
+      }
+
+      const containerW = container.clientWidth;
+      const containerH = container.clientHeight;
+      const isQuarterTurn = Math.abs(rotation) % 180 === 90;
+      const baseStageW = isQuarterTurn ? stage.clientHeight : stage.clientWidth;
+      const baseStageH = isQuarterTurn ? stage.clientWidth : stage.clientHeight;
+      const stageW = baseStageW * currentZoom;
+      const stageH = baseStageH * currentZoom;
+
+      const overflowsX = stageW > containerW + 2;
+      const overflowsY = stageH > containerH + 2;
+
+      return {
+        maxPanX: overflowsX ? (stageW - containerW) / 2 + 48 : 0,
+        maxPanY: overflowsY ? (stageH - containerH) / 2 + 48 : 0,
+        overflows: overflowsX || overflowsY,
+      };
+    },
+    [rotation]
+  );
 
   const goToNextSpread = useCallback(() => {
     if (currentSpreadIndex < spreads.length - 1) {
@@ -228,40 +306,78 @@ export function PagedReader({
     }
   }, [currentSpreadIndex, onCurrentIndexChange, spreads]);
 
-  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (event.ctrlKey || event.metaKey) {
+  // Attach non-passive wheel listener so preventDefault works reliably and trackpad flicks are debounced
+  useEffect(() => {
+    const element = containerRef.current;
+    if (!element) return;
+
+    const handleWheel = (event: globalThis.WheelEvent) => {
+      if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        const delta = event.deltaY < 0 ? 0.25 : -0.25;
+        setZoom((z) => {
+          const nextZoom = Math.min(8, Math.max(1, Number((z + delta).toFixed(2))));
+          if (nextZoom === 1) {
+            setPan({ x: 0, y: 0 });
+          }
+          return nextZoom;
+        });
+        return;
+      }
+
+      const { maxPanX, maxPanY, overflows } = getMaxPan(zoomRef.current);
+      if (zoomRef.current > 1 || overflows) {
+        event.preventDefault();
+        setPan((prev) => ({
+          x: Math.max(-maxPanX, Math.min(maxPanX, prev.x - event.deltaX)),
+          y: Math.max(-maxPanY, Math.min(maxPanY, prev.y - event.deltaY)),
+        }));
+        return;
+      }
+
+      const delta = event.deltaMode === 1 ? event.deltaY * 40 : event.deltaY;
+      if (Math.abs(delta) < 1) {
+        return;
+      }
+
       event.preventDefault();
-      const delta = event.deltaY < 0 ? 0.25 : -0.25;
-      setZoom((z) => {
-        const nextZoom = Math.min(8, Math.max(1, Number((z + delta).toFixed(2))));
-        if (nextZoom === 1) {
-          setPan({ x: 0, y: 0 });
+      const now = performance.now();
+
+      // Swallow inertial trackpad tail right after a spread flip
+      if (now - lastWheelFlipAtRef.current < 260) {
+        wheelAccumRef.current = 0;
+        return;
+      }
+
+      if (
+        now - lastWheelEventAtRef.current > 160 ||
+        (wheelAccumRef.current !== 0 && Math.sign(delta) !== Math.sign(wheelAccumRef.current))
+      ) {
+        wheelAccumRef.current = 0;
+      }
+
+      lastWheelEventAtRef.current = now;
+      wheelAccumRef.current += delta;
+
+      if (Math.abs(wheelAccumRef.current) >= 40) {
+        const flipForward = wheelAccumRef.current > 0;
+        wheelAccumRef.current = 0;
+        lastWheelFlipAtRef.current = now;
+        if (flipForward) {
+          goToNextSpread();
+        } else {
+          goToPrevSpread();
         }
-        return nextZoom;
-      });
-      return;
-    }
+      }
+    };
 
-    if (Math.abs(event.deltaY) < 8) {
-      return;
-    }
-
-    event.preventDefault();
-    if (event.deltaY > 0) {
-      goToNextSpread();
-    } else {
-      goToPrevSpread();
-    }
-  };
+    element.addEventListener("wheel", handleWheel, { passive: false });
+    return () => element.removeEventListener("wheel", handleWheel);
+  }, [getMaxPan, goToNextSpread, goToPrevSpread]);
 
   useEffect(() => {
     const handleKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "SELECT" ||
-        document.activeElement?.tagName === "TEXTAREA" ||
-        (document.activeElement as HTMLElement)?.isContentEditable
-      ) {
+      if (isEditableTarget(document.activeElement)) {
         return;
       }
 
@@ -298,7 +414,7 @@ export function PagedReader({
         goToNextSpread();
         return;
       }
-      if (event.key === "PageUp") {
+      if (event.key === "PageUp" || event.key === "ArrowUp") {
         event.preventDefault();
         goToPrevSpread();
         return;
@@ -352,6 +468,39 @@ export function PagedReader({
     }
   }, [zoom, calculateOriginalScale]);
 
+  const executeClickZoneAction = useCallback(
+    (ratio: number) => {
+      if (ratio >= 0.3 && ratio <= 0.7) {
+        if (clickCenterZoom) {
+          toggleOriginalScaleZoom();
+        } else {
+          onToggleHUD?.();
+        }
+        return;
+      }
+
+      if (zoomRef.current > 1) {
+        return;
+      }
+
+      const isNextOnLeft = isNextSpreadOnLeft(direction, sideClickMode);
+      if (ratio < 0.3) {
+        if (isNextOnLeft) {
+          goToNextSpread();
+        } else {
+          goToPrevSpread();
+        }
+      } else if (ratio > 0.7) {
+        if (isNextOnLeft) {
+          goToPrevSpread();
+        } else {
+          goToNextSpread();
+        }
+      }
+    },
+    [clickCenterZoom, direction, goToNextSpread, goToPrevSpread, onToggleHUD, sideClickMode, toggleOriginalScaleZoom]
+  );
+
   // Click zone handling (left, center, right)
   const handleClickZone = (event: React.MouseEvent<HTMLDivElement>) => {
     if (hasDraggedRef.current) {
@@ -363,38 +512,19 @@ export function PagedReader({
     const clickX = event.clientX - rect.left;
     const ratio = clickX / rect.width;
 
-    if (ratio >= 0.3 && ratio <= 0.7) {
-      // Center zone (30% ~ 70%)
-      if (clickCenterZoom) {
-        toggleOriginalScaleZoom();
-      } else {
-        onToggleHUD?.();
+    if (doubleClickZoom) {
+      clearClickTimer();
+      if (event.detail >= 2) {
+        return;
       }
+      clickTimerRef.current = window.setTimeout(() => {
+        clickTimerRef.current = null;
+        executeClickZoneAction(ratio);
+      }, 200);
       return;
     }
 
-    // If currently zoomed in, avoid side clicks accidentally triggering page flips
-    if (zoom > 1) {
-      return;
-    }
-
-    const isNextOnLeft = isNextSpreadOnLeft(direction, sideClickMode);
-
-    if (ratio < 0.3) {
-      // Left zone
-      if (isNextOnLeft) {
-        goToNextSpread();
-      } else {
-        goToPrevSpread();
-      }
-    } else if (ratio > 0.7) {
-      // Right zone
-      if (isNextOnLeft) {
-        goToPrevSpread();
-      } else {
-        goToNextSpread();
-      }
-    }
+    executeClickZoneAction(ratio);
   };
 
   const handleDoubleClick = (event: React.MouseEvent<HTMLDivElement>) => {
@@ -402,11 +532,14 @@ export function PagedReader({
     if (!doubleClickZoom) {
       return;
     }
+    clearClickTimer();
     toggleOriginalScaleZoom();
   };
 
   const handleMouseDown = (event: React.MouseEvent) => {
-    if (zoom <= 1 || event.button !== 0) return;
+    if (event.button !== 0) return;
+    const { overflows } = getMaxPan(zoom);
+    if (zoom <= 1 && !overflows) return;
     isDraggingRef.current = true;
     setIsDragging(true);
     hasDraggedRef.current = false;
@@ -419,28 +552,16 @@ export function PagedReader({
   };
 
   const handleMouseMove = (event: React.MouseEvent) => {
-    if (!isDraggingRef.current || zoom <= 1) return;
+    if (!isDraggingRef.current) return;
     const dx = event.clientX - dragStartRef.current.x;
     const dy = event.clientY - dragStartRef.current.y;
     if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
       hasDraggedRef.current = true;
     }
 
-    let nextPanX = dragStartRef.current.panX + dx;
-    let nextPanY = dragStartRef.current.panY + dy;
-
-    if (containerRef.current && spreadStageRef.current) {
-      const containerW = containerRef.current.clientWidth;
-      const containerH = containerRef.current.clientHeight;
-      const stageW = spreadStageRef.current.clientWidth * zoom;
-      const stageH = spreadStageRef.current.clientHeight * zoom;
-
-      const maxPanX = Math.max(0, (stageW - containerW) / 2) + 120;
-      const maxPanY = Math.max(0, (stageH - containerH) / 2) + 120;
-
-      nextPanX = Math.max(-maxPanX, Math.min(maxPanX, nextPanX));
-      nextPanY = Math.max(-maxPanY, Math.min(maxPanY, nextPanY));
-    }
+    const { maxPanX, maxPanY } = getMaxPan(zoom);
+    const nextPanX = Math.max(-maxPanX, Math.min(maxPanX, dragStartRef.current.panX + dx));
+    const nextPanY = Math.max(-maxPanY, Math.min(maxPanY, dragStartRef.current.panY + dy));
 
     setPan({
       x: nextPanX,
@@ -471,13 +592,13 @@ export function PagedReader({
   const stageStyle: React.CSSProperties = {
     transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom}) rotate(${rotation}deg)`,
     transformOrigin: "center center",
-    transition: isDraggingRef.current ? "none" : zoom === 1 ? "transform 0.15s ease-out" : "none",
+    transition: isDragging ? "none" : zoom === 1 ? "transform 0.15s ease-out" : "none",
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
   };
 
-  const getImageStyle = (page: FlatReaderPage): React.CSSProperties => {
+  const getImageStyle = (): React.CSSProperties => {
     const filterCSS = getFilterCSS(filter);
     const baseStyle: React.CSSProperties = {
       filter: filterCSS,
@@ -520,19 +641,20 @@ export function PagedReader({
     }
   };
 
+  const canGrabCursor = zoom > 1 || fitMode === "width" || fitMode === "original";
+
   return (
     <div
       ref={containerRef}
       className={cn(
         "relative flex h-full min-h-0 w-full overflow-hidden bg-background outline-none select-none",
-        zoom > 1 ? (isDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-pointer"
+        canGrabCursor ? (isDragging ? "cursor-grabbing" : "cursor-grab") : "cursor-pointer"
       )}
       onClick={handleClickZone}
       onDoubleClick={handleDoubleClick}
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
-      onWheel={handleWheel}
       tabIndex={0}
     >
       <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden pointer-events-none">
@@ -541,25 +663,65 @@ export function PagedReader({
           className="flex items-center justify-center pointer-events-auto"
           style={stageStyle}
         >
-          {displayPages.map((page) => (
-            <img
-              key={page.id}
-              alt={`${page.chapterTitle} #${page.pageIndex + 1}`}
-              className="select-none object-contain"
-              decoding="async"
-              draggable={false}
-              loading="eager"
-              onLoad={(event) => {
-                const image = event.currentTarget;
-                if (!image.naturalWidth || !image.naturalHeight) {
-                  return;
-                }
-                onMetricMeasured(page.id, image.naturalWidth, image.naturalHeight);
-              }}
-              src={page.sourceURL}
-              style={getImageStyle(page)}
-            />
-          ))}
+          {displayPages.map((page) => {
+            const isFailed = Boolean(failedPages[page.id]);
+            const retryVersion = retryVersions[page.id] ?? 0;
+
+            if (isFailed) {
+              return (
+                <div
+                  key={page.id}
+                  onClick={(e) => e.stopPropagation()}
+                  className="flex flex-col items-center justify-center gap-3 rounded-xl border border-border/70 bg-card/80 px-6 py-8 text-center"
+                  style={{ width: Math.min(maxPageWidth, 360), height: Math.min(contentHeight, 480) }}
+                >
+                  <span className="text-xs font-medium text-muted-foreground">
+                    {t("reader.loadFailed")}
+                  </span>
+                  <span className="text-[11px] font-mono text-muted-foreground/70 truncate max-w-full">
+                    {page.fileName}
+                  </span>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      setFailedPages((prev) => ({ ...prev, [page.id]: false }));
+                      setRetryVersions((prev) => ({
+                        ...prev,
+                        [page.id]: (prev[page.id] ?? 0) + 1,
+                      }));
+                    }}
+                  >
+                    {t("downloader.retry")}
+                  </Button>
+                </div>
+              );
+            }
+
+            return (
+              <img
+                key={`${page.id}:${retryVersion}`}
+                alt={`${page.chapterTitle} #${page.pageIndex + 1}`}
+                className="select-none object-contain"
+                decoding="async"
+                draggable={false}
+                loading="eager"
+                onError={() => {
+                  setFailedPages((prev) => ({ ...prev, [page.id]: true }));
+                }}
+                onLoad={(event) => {
+                  const image = event.currentTarget;
+                  if (!image.naturalWidth || !image.naturalHeight) {
+                    return;
+                  }
+                  onMetricMeasured(page.id, image.naturalWidth, image.naturalHeight);
+                }}
+                src={page.sourceURL}
+                style={getImageStyle()}
+              />
+            );
+          })}
         </div>
       </div>
     </div>

@@ -36,6 +36,15 @@ export class AppErrorBoundary extends Component<Props, State> {
           <pre className="mt-4 overflow-auto rounded-2xl bg-muted px-4 py-3 text-xs text-foreground">
             {this.state.error.stack || this.state.error.message}
           </pre>
+          <div className="mt-5 flex justify-end">
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="inline-flex h-8 items-center justify-center rounded-lg border border-border bg-primary px-3.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90 cursor-pointer"
+            >
+              {i18n.t("downloader.retry")}
+            </button>
+          </div>
         </section>
       </main>
     );

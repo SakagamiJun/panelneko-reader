@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useSyncExternalStore } from "react";
 import { isMacPlatform } from "@/lib/system";
 import { isWailsEnvironment } from "@/lib/runtime";
 import { Events, Window as WailsWindow } from "@wailsio/runtime";
 
-function checkIsFullscreen(): boolean {
+function checkDomFullscreen(): boolean {
   if (typeof window === "undefined") {
     return false;
   }
@@ -12,69 +12,96 @@ function checkIsFullscreen(): boolean {
   const isMediaFs =
     typeof window.matchMedia === "function" &&
     window.matchMedia("(display-mode: fullscreen)").matches;
-  const isScreenFs =
-    typeof window.screen !== "undefined" &&
-    window.innerWidth > 0 &&
-    window.screen.width > 0 &&
-    window.innerWidth === window.screen.width &&
-    window.innerHeight === window.screen.height;
 
-  return Boolean(isDocFs || isMediaFs || isScreenFs);
+  return Boolean(isDocFs || isMediaFs);
+}
+
+let fullscreenSnapshot = checkDomFullscreen();
+const listeners = new Set<() => void>();
+let cleanupStore: (() => void) | null = null;
+
+function setFullscreenSnapshot(next: boolean) {
+  if (fullscreenSnapshot === next) {
+    return;
+  }
+  fullscreenSnapshot = next;
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function attachFullscreenListeners(): () => void {
+  if (typeof window === "undefined") {
+    return () => {};
+  }
+
+  let active = true;
+
+  const syncFromDom = () => {
+    setFullscreenSnapshot(checkDomFullscreen());
+  };
+
+  if (isWailsEnvironment()) {
+    WailsWindow.IsFullscreen()
+      .then((wailsFs) => {
+        if (active && typeof wailsFs === "boolean") {
+          setFullscreenSnapshot(wailsFs);
+        }
+      })
+      .catch((err) => {
+        console.warn("Failed to query Wails fullscreen state:", err);
+      });
+  } else {
+    syncFromDom();
+  }
+
+  document.addEventListener("fullscreenchange", syncFromDom);
+
+  let offFs: (() => void) | undefined;
+  let offUnFs: (() => void) | undefined;
+
+  if (isWailsEnvironment()) {
+    try {
+      offFs = Events.On(Events.Types.Common.WindowFullscreen, () => {
+        setFullscreenSnapshot(true);
+      });
+      offUnFs = Events.On(Events.Types.Common.WindowUnFullscreen, () => {
+        setFullscreenSnapshot(false);
+      });
+    } catch (err) {
+      console.warn("Failed to subscribe to Wails fullscreen events:", err);
+    }
+  }
+
+  return () => {
+    active = false;
+    document.removeEventListener("fullscreenchange", syncFromDom);
+    if (offFs) offFs();
+    if (offUnFs) offUnFs();
+  };
+}
+
+function subscribeFullscreen(listener: () => void): () => void {
+  listeners.add(listener);
+  if (listeners.size === 1) {
+    cleanupStore = attachFullscreenListeners();
+  }
+
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0 && cleanupStore) {
+      cleanupStore();
+      cleanupStore = null;
+    }
+  };
+}
+
+function getFullscreenSnapshot(): boolean {
+  return fullscreenSnapshot;
 }
 
 export function useFullscreen(): boolean {
-  const [isFullscreen, setIsFullscreen] = useState(checkIsFullscreen);
-
-  useEffect(() => {
-    let mounted = true;
-
-    const updateFullscreen = () => {
-      const fs = checkIsFullscreen();
-      if (mounted) {
-        setIsFullscreen(fs);
-      }
-
-      if (isWailsEnvironment()) {
-        WailsWindow.IsFullscreen()
-          .then((wailsFs) => {
-            if (mounted && typeof wailsFs === "boolean") {
-              setIsFullscreen(wailsFs);
-            }
-          })
-          .catch(() => {});
-      }
-    };
-
-    updateFullscreen();
-    document.addEventListener("fullscreenchange", updateFullscreen);
-    window.addEventListener("resize", updateFullscreen);
-
-    let offFs: (() => void) | undefined;
-    let offUnFs: (() => void) | undefined;
-
-    if (isWailsEnvironment()) {
-      try {
-        offFs = Events.On(Events.Types.Common.WindowFullscreen as any, () => {
-          if (mounted) setIsFullscreen(true);
-        });
-        offUnFs = Events.On(Events.Types.Common.WindowUnFullscreen as any, () => {
-          if (mounted) setIsFullscreen(false);
-        });
-      } catch {
-        // Fallback silently if Common event types not supported in environment
-      }
-    }
-
-    return () => {
-      mounted = false;
-      document.removeEventListener("fullscreenchange", updateFullscreen);
-      window.removeEventListener("resize", updateFullscreen);
-      if (offFs) offFs();
-      if (offUnFs) offUnFs();
-    };
-  }, []);
-
-  return isFullscreen;
+  return useSyncExternalStore(subscribeFullscreen, getFullscreenSnapshot, () => false);
 }
 
 export function useHasTrafficLights(): boolean {

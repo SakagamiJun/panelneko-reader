@@ -28,6 +28,7 @@ import type {
   ReaderManifest,
 } from "@/lib/contracts";
 import { useFullscreen, useHasTrafficLights } from "@/hooks/use-traffic-lights";
+import { isMacPlatform } from "@/lib/system";
 import { cn } from "@/lib/utils";
 import { toggleWindowFullscreen } from "@/lib/runtime";
 
@@ -57,8 +58,8 @@ interface ReaderTopBarProps {
   onExitReader: () => void;
   visible: boolean;
   menuLocked?: boolean;
-  onToggleLock?: () => void;
-  onHide: () => void;
+  onToggleLock: () => void;
+  onPopoverOpenChange?: (open: boolean) => void;
   onOpenFullSettings?: () => void;
 }
 
@@ -89,12 +90,13 @@ export function ReaderTopBar({
   visible,
   menuLocked,
   onToggleLock,
-  onHide,
+  onPopoverOpenChange,
   onOpenFullSettings,
 }: ReaderTopBarProps) {
   const { t } = useTranslation();
   const isFullscreen = useFullscreen();
   const hasTrafficLights = useHasTrafficLights();
+  const isMac = isMacPlatform();
   const [chaptersOpen, setChaptersOpen] = useState(false);
   const [jumpOpen, setJumpOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -105,8 +107,20 @@ export function ReaderTopBar({
   const settingsRef = useRef<HTMLDivElement>(null);
 
   const currentPage = activePage ? activePage.globalPage : currentIndex + 1;
+  const anyPopoverOpen = chaptersOpen || jumpOpen || settingsOpen;
 
   useEffect(() => {
+    onPopoverOpenChange?.(anyPopoverOpen);
+  }, [anyPopoverOpen, onPopoverOpenChange]);
+
+  useEffect(() => {
+    return () => {
+      onPopoverOpenChange?.(false);
+    };
+  }, [onPopoverOpenChange]);
+
+  useEffect(() => {
+    if (!anyPopoverOpen) return;
     const handleClickOutside = (e: MouseEvent) => {
       if (chaptersRef.current && !chaptersRef.current.contains(e.target as Node)) {
         setChaptersOpen(false);
@@ -120,13 +134,14 @@ export function ReaderTopBar({
     };
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [anyPopoverOpen]);
 
   useEffect(() => {
+    if (!anyPopoverOpen) return;
     // Capture Escape before the app-level "back to library" shortcut so closing
     // a reader popover does not also leave the reader.
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || (!chaptersOpen && !jumpOpen && !settingsOpen)) {
+      if (e.key !== "Escape") {
         return;
       }
       e.preventDefault();
@@ -141,10 +156,12 @@ export function ReaderTopBar({
     };
     window.addEventListener("keydown", handleKeyDown, true);
     return () => window.removeEventListener("keydown", handleKeyDown, true);
-  }, [chaptersOpen, jumpOpen, settingsOpen]);
+  }, [anyPopoverOpen, chaptersOpen, jumpOpen, settingsOpen]);
 
   const toggleFullscreen = () => {
-    void toggleWindowFullscreen();
+    void toggleWindowFullscreen().catch((err) => {
+      console.warn("Failed to toggle window fullscreen:", err);
+    });
   };
 
   const handleJumpSubmit = (e: React.FormEvent) => {
@@ -354,69 +371,73 @@ export function ReaderTopBar({
                 {t("settings.readerPreferences")}
               </div>
 
-              {/* Spread layout */}
-              <div className="space-y-1">
-                <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  {t("reader.spreadMode")}
-                </label>
-                <SegmentedControl<ReaderSpreadMode>
-                  size="sm"
-                  className="w-full flex"
-                  value={spreadMode}
-                  onChange={onSpreadModeChange}
-                  options={[
-                    { value: "auto", label: t("reader.spreadAuto") },
-                    { value: "single", label: t("reader.spreadSingle") },
-                    { value: "double", label: t("reader.spreadDouble") },
-                  ]}
-                />
-              </div>
+              {mode === "paged" && (
+                <>
+                  {/* Spread layout */}
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      {t("reader.spreadMode")}
+                    </label>
+                    <SegmentedControl<ReaderSpreadMode>
+                      size="sm"
+                      className="w-full flex"
+                      value={spreadMode}
+                      onChange={onSpreadModeChange}
+                      options={[
+                        { value: "auto", label: t("reader.spreadAuto") },
+                        { value: "single", label: t("reader.spreadSingle") },
+                        { value: "double", label: t("reader.spreadDouble") },
+                      ]}
+                    />
+                  </div>
 
-              {/* Reading Direction */}
-              <div className="space-y-1">
-                <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  {t("reader.direction")}
-                </label>
-                <SegmentedControl<ReaderDirection>
-                  size="sm"
-                  className="w-full flex"
-                  value={direction}
-                  onChange={onDirectionChange}
-                  options={[
-                    { value: "rtl", label: t("reader.directionRTL") },
-                    { value: "ltr", label: t("reader.directionLTR") },
-                  ]}
-                />
-              </div>
+                  {/* Reading Direction */}
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      {t("reader.direction")}
+                    </label>
+                    <SegmentedControl<ReaderDirection>
+                      size="sm"
+                      className="w-full flex"
+                      value={direction}
+                      onChange={onDirectionChange}
+                      options={[
+                        { value: "rtl", label: t("reader.directionRTL") },
+                        { value: "ltr", label: t("reader.directionLTR") },
+                      ]}
+                    />
+                  </div>
 
-              {/* Cover Solo */}
-              <div className="flex items-center justify-between py-1">
-                <span className="text-xs font-medium text-foreground">{t("reader.coverSolo")}</span>
-                <Switch
-                  size="sm"
-                  checked={coverSolo}
-                  onChange={onCoverSoloChange}
-                />
-              </div>
+                  {/* Cover Solo */}
+                  <div className="flex items-center justify-between py-1">
+                    <span className="text-xs font-medium text-foreground">{t("reader.coverSolo")}</span>
+                    <Switch
+                      size="sm"
+                      checked={coverSolo}
+                      onChange={onCoverSoloChange}
+                    />
+                  </div>
 
-              {/* Fit Mode */}
-              <div className="space-y-1">
-                <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  {t("reader.fitMode")}
-                </label>
-                <SegmentedControl<ReaderFitMode>
-                  size="sm"
-                  className="w-full flex"
-                  value={fitMode}
-                  onChange={onFitModeChange}
-                  options={[
-                    { value: "contain", label: t("reader.fitContain") },
-                    { value: "width", label: t("reader.fitWidth") },
-                    { value: "height", label: t("reader.fitHeight") },
-                    { value: "original", label: t("reader.fitOriginal") },
-                  ]}
-                />
-              </div>
+                  {/* Fit Mode */}
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                      {t("reader.fitMode")}
+                    </label>
+                    <SegmentedControl<ReaderFitMode>
+                      size="sm"
+                      className="w-full flex"
+                      value={fitMode}
+                      onChange={onFitModeChange}
+                      options={[
+                        { value: "contain", label: t("reader.fitContain") },
+                        { value: "width", label: t("reader.fitWidth") },
+                        { value: "height", label: t("reader.fitHeight") },
+                        { value: "original", label: t("reader.fitOriginal") },
+                      ]}
+                    />
+                  </div>
+                </>
+              )}
 
               {/* Visual Filter */}
               <div className="space-y-1">
@@ -476,7 +497,7 @@ export function ReaderTopBar({
                     className="w-full h-7 text-[11px] text-muted-foreground hover:text-foreground justify-between px-2"
                   >
                     <span>{t("reader.allSettings")}</span>
-                    <span className="font-mono text-[9px] opacity-60">⌘,</span>
+                    <span className="font-mono text-[9px] opacity-60">{isMac ? "⌘," : "Ctrl+,"}</span>
                   </Button>
                 </div>
               )}
@@ -489,7 +510,7 @@ export function ReaderTopBar({
           type="button"
           size="sm"
           variant="ghost"
-          onClick={onToggleLock ?? onHide}
+          onClick={onToggleLock}
           className="h-8 w-8 p-0 text-muted-foreground hover:text-foreground"
           title={t("reader.collapseMenu")}
         >
@@ -505,7 +526,7 @@ export function ReaderTopBar({
           type="button"
           size="sm"
           variant="ghost"
-          onClick={onToggleLock ?? onHide}
+          onClick={onToggleLock}
           className="h-8 w-8 p-0 rounded-md bg-background/60 hover:bg-background/90 text-muted-foreground/70 hover:text-foreground border border-border/40 shadow-sm backdrop-blur-md transition-all"
           title={t("reader.expandMenu")}
         >

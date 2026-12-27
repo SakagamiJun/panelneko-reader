@@ -1,13 +1,13 @@
 import { useEffect, useState, useRef, useMemo, useCallback } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { Folder, Loader2, RefreshCw } from "lucide-react";
+import { Folder, Loader2 } from "lucide-react";
 import { AppHeader } from "@/components/app-header";
 import { LibraryGrid, type LibraryScrollSnapshot } from "@/components/library/library-grid";
 import { SettingsDialog, type SettingsTab } from "@/components/sections/settings-dialog";
 import { OnlineSearchDialog } from "@/components/sections/online-search-dialog";
 import { MangaBatchLinkDialog } from "@/components/sections/manga-batch-link-dialog";
-import { ReaderController, type ReaderJumpRequest } from "@/components/reader-controller";
+import { ReaderController } from "@/components/reader-controller";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { UpdateToast } from "@/components/ui/update-toast";
@@ -26,7 +26,16 @@ import { i18n } from "@/lib/i18n";
 import { emitRuntimeEvent, isWailsEnvironment } from "@/lib/runtime";
 import { Events } from "@wailsio/runtime";
 import { resolveLocale, resolveTheme } from "@/lib/system";
-import { cn } from "@/lib/utils";
+import { isEditableTarget } from "@/lib/utils";
+
+function computeSourcesSignature(sources?: LibrarySource[]) {
+  if (!sources) return "";
+  return sources.map((s) => `${s.id}:${s.path}:${s.enabled}:${s.mangaCount || 0}`).join("|");
+}
+
+function getCollectionViewKey(collectionPath: string, sourceID?: string | null) {
+  return `collection:${sourceID || "default"}::${collectionPath}`;
+}
 
 export default function App() {
   const { t } = useTranslation();
@@ -38,25 +47,20 @@ export default function App() {
   const [selectedCollectionSourceID, setSelectedCollectionSourceID] = useState<string | null>(null);
   const [selectedLibraryID, setSelectedLibraryID] = useState<string | null>(null);
   const [readerMode, setReaderMode] = useState<"scroll" | "paged">("paged");
-  const [readerJumpRequest, setReaderJumpRequest] = useState<ReaderJumpRequest | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSourceID, setSelectedSourceID] = useState<string>("all");
   const [showOffline, setShowOffline] = useState(false);
   const [offlineMangaAlert, setOfflineMangaAlert] = useState<LibraryManga | null>(null);
   const [collectionToToggle, setCollectionToToggle] = useState<LibraryManga | null>(null);
   const [updateNotification, setUpdateNotification] = useState<UpdateCheckResult | null>(null);
-  const [showOfflineToast, setShowOfflineToast] = useState(false);
+  const [dismissedOfflineSignature, setDismissedOfflineSignature] = useState("");
   const [dropToastMessage, setDropToastMessage] = useState<string | null>(null);
   const [onlineSearchOpen, setOnlineSearchOpen] = useState(false);
   const [onlineSearchSource, setOnlineSearchSource] = useState<"copymanga" | "klz9">("copymanga");
   const [onlineSearchQuery, setOnlineSearchQuery] = useState("");
   const [batchLinkOpen, setBatchLinkOpen] = useState(false);
-  const prevOfflineSourcesCountRef = useRef<number | null>(null);
   const hasCheckedStartupRef = useRef(false);
   const libraryScrollSnapshotsRef = useRef<Map<string, LibraryScrollSnapshot>>(new Map());
-
-  const getCollectionViewKey = (collectionPath: string, sourceID?: string | null) =>
-    `collection:${sourceID || "default"}::${collectionPath}`;
 
   const libraryViewKey = selectedCollectionPath
     ? getCollectionViewKey(selectedCollectionPath, selectedCollectionSourceID)
@@ -81,6 +85,11 @@ export default function App() {
     queryKey: ["reader", selectedLibraryID],
     enabled: Boolean(selectedLibraryID),
     queryFn: () => appAdapter.getReaderManifest(selectedLibraryID!),
+  });
+
+  const onlineLinksQuery = useQuery({
+    queryKey: ["mangaOnlineLinks"],
+    queryFn: () => appAdapter.getAllMangaOnlineLinks(),
   });
 
   const handleDroppedPaths = useCallback(
@@ -119,7 +128,6 @@ export default function App() {
   useEffect(() => {
     const offSettings = appAdapter.subscribe(EVENTS.SETTINGS_UPDATED, () => {
       void queryClient.invalidateQueries({ queryKey: ["settings"] });
-      void queryClient.invalidateQueries({ queryKey: ["library"] });
     });
     const offLibrary = appAdapter.subscribe(EVENTS.LIBRARY_UPDATED, () => {
       void queryClient.invalidateQueries({ queryKey: ["library"] });
@@ -135,29 +143,34 @@ export default function App() {
     };
   }, [handleDroppedPaths, queryClient]);
 
+  const autoCheckUpdates = settingsQuery.data?.autoCheckUpdates;
   useEffect(() => {
-    const settings = settingsQuery.data;
-    if (!settings || hasCheckedStartupRef.current) return;
-    if (settings.autoCheckUpdates === false) return;
+    if (autoCheckUpdates === undefined || autoCheckUpdates === false || hasCheckedStartupRef.current) {
+      return;
+    }
 
-    hasCheckedStartupRef.current = true;
     const timer = window.setTimeout(async () => {
+      if (hasCheckedStartupRef.current) return;
+      hasCheckedStartupRef.current = true;
       try {
         const result = await appAdapter.checkForUpdates();
         if (result && result.hasUpdate) {
           setUpdateNotification(result);
         }
-      } catch {
-        // Silently ignore failures on startup auto-check
+      } catch (err) {
+        console.warn("Startup update check failed:", err);
       }
     }, 1500);
 
     return () => window.clearTimeout(timer);
-  }, [settingsQuery.data]);
+  }, [autoCheckUpdates]);
+
+  const themeMode = settingsQuery.data?.themeMode;
+  const localeMode = settingsQuery.data?.localeMode;
+  const locale = settingsQuery.data?.locale;
 
   useEffect(() => {
-    const settings = settingsQuery.data;
-    if (!settings) {
+    if (!themeMode || !localeMode || !locale) {
       return;
     }
 
@@ -167,18 +180,15 @@ export default function App() {
         : null;
 
     const applyTheme = () => {
-      const resolvedTheme = resolveTheme(
-        settings.themeMode,
-        mediaQuery?.matches ?? false
-      );
+      const resolvedTheme = resolveTheme(themeMode, mediaQuery?.matches ?? false);
       document.documentElement.setAttribute("data-theme", resolvedTheme);
       emitRuntimeEvent(EVENTS.THEME_RESOLVED, {
-        mode: settings.themeMode,
+        mode: themeMode,
         resolved: resolvedTheme,
       });
     };
 
-    const resolvedLocale = resolveLocale(settings, navigator.languages);
+    const resolvedLocale = resolveLocale({ localeMode, locale }, navigator.languages);
     void i18n.changeLanguage(resolvedLocale);
 
     applyTheme();
@@ -186,19 +196,13 @@ export default function App() {
     let offWailsTheme: (() => void) | undefined;
     if (isWailsEnvironment()) {
       try {
-        offWailsTheme = Events.On(Events.Types.Common.ThemeChanged as any, applyTheme);
-      } catch {
-        // Fallback silently if not in desktop mode
+        offWailsTheme = Events.On(Events.Types.Common.ThemeChanged, applyTheme);
+      } catch (err) {
+        console.warn("Failed to subscribe to Wails theme change events:", err);
       }
     }
 
-    if (!mediaQuery) {
-      return () => {
-        if (offWailsTheme) offWailsTheme();
-      };
-    }
-
-    if (typeof mediaQuery.addEventListener === "function") {
+    if (mediaQuery && typeof mediaQuery.addEventListener === "function") {
       mediaQuery.addEventListener("change", applyTheme);
       return () => {
         mediaQuery.removeEventListener("change", applyTheme);
@@ -206,29 +210,16 @@ export default function App() {
       };
     }
 
-    if (typeof mediaQuery.addListener === "function") {
-      mediaQuery.addListener(applyTheme);
-      return () => {
-        mediaQuery.removeListener(applyTheme);
-        if (offWailsTheme) offWailsTheme();
-      };
-    }
-
     return () => {
       if (offWailsTheme) offWailsTheme();
     };
-  }, [settingsQuery.data]);
+  }, [themeMode, localeMode, locale]);
 
   useEffect(() => {
     if (!selectedLibraryID || !settingsQuery.data || settingsOpen) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "SELECT" ||
-        document.activeElement?.tagName === "TEXTAREA" ||
-        (document.activeElement as HTMLElement)?.isContentEditable
-      ) {
+      if (isEditableTarget(document.activeElement)) {
         return;
       }
 
@@ -251,12 +242,7 @@ export default function App() {
     if (selectedLibraryID || !selectedCollectionPath) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "SELECT" ||
-        document.activeElement?.tagName === "TEXTAREA" ||
-        (document.activeElement as HTMLElement)?.isContentEditable
-      ) {
+      if (isEditableTarget(document.activeElement)) {
         return;
       }
 
@@ -271,29 +257,21 @@ export default function App() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [selectedLibraryID, selectedCollectionPath]);
 
-  useEffect(() => {
-    if (
-      selectedCollectionSourceID &&
-      selectedSourceID !== "all" &&
-      selectedCollectionSourceID !== selectedSourceID
-    ) {
-      setSelectedCollectionPath(null);
-      setSelectedCollectionSourceID(null);
-    }
-  }, [selectedSourceID, selectedCollectionSourceID]);
-
-  useEffect(() => {
-    setReaderJumpRequest(null);
-  }, [selectedLibraryID]);
-
   const settingsMutation = useMutation({
     mutationFn: (input: AppSettings) => appAdapter.updateSettings(input),
-    onSuccess: async (updated) => {
-      queryClient.setQueryData(["settings"], updated);
-      await queryClient.invalidateQueries({ queryKey: ["settings"] });
+    onMutate: async (input) => {
+      const previous = queryClient.getQueryData<AppSettings>(["settings"]);
+      queryClient.setQueryData(["settings"], input);
+      return { previous };
     },
-    onError: (err) => {
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["settings"], updated);
+    },
+    onError: (err, _input, context) => {
       console.error("Failed to update settings:", err);
+      if (context?.previous) {
+        queryClient.setQueryData(["settings"], context.previous);
+      }
     },
   });
 
@@ -302,6 +280,9 @@ export default function App() {
     onSuccess: async () => {
       await queryClient.invalidateQueries({ queryKey: ["library"] });
     },
+    onError: (err) => {
+      console.error("Failed to toggle pin:", err);
+    },
   });
 
   const toggleCollectionMutation = useMutation({
@@ -309,10 +290,13 @@ export default function App() {
     onSuccess: async (isColl, mangaID) => {
       await queryClient.invalidateQueries({ queryKey: ["library"] });
       setCollectionToToggle(null);
-      if (!isColl && currentCollection?.id === mangaID) {
+      if (!isColl && currentCollectionRef.current?.id === mangaID) {
         setSelectedCollectionPath(null);
         setSelectedCollectionSourceID(null);
       }
+    },
+    onError: (err) => {
+      console.error("Failed to toggle collection:", err);
     },
   });
 
@@ -322,16 +306,23 @@ export default function App() {
       await queryClient.invalidateQueries({ queryKey: ["library"] });
       await queryClient.invalidateQueries({ queryKey: ["settings"] });
     },
+    onError: (err) => {
+      console.error("Failed to scan library:", err);
+    },
   });
 
   const settings = settingsQuery.data;
+  const library = useMemo(() => libraryQuery.data ?? [], [libraryQuery.data]);
 
-  const library = libraryQuery.data ?? [];
-
-  const onlineLinksQuery = useQuery({
-    queryKey: ["mangaOnlineLinks"],
-    queryFn: () => appAdapter.getAllMangaOnlineLinks(),
-  });
+  const libraryByIdRef = useRef<Map<string, LibraryManga>>(new Map());
+  const libraryById = useMemo(() => {
+    const map = new Map<string, LibraryManga>();
+    for (const item of library) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [library]);
+  libraryByIdRef.current = libraryById;
 
   const onlineLinksMap = useMemo(() => {
     const map = new Map<string, MangaOnlineLink>();
@@ -340,46 +331,45 @@ export default function App() {
     }
     return map;
   }, [onlineLinksQuery.data]);
+  const onlineLinksMapRef = useRef(onlineLinksMap);
+  onlineLinksMapRef.current = onlineLinksMap;
 
-  const handleToggleAutoFollow = async (mangaID: string) => {
-    const link = onlineLinksMap.get(mangaID);
-    if (!link) {
-      setBatchLinkOpen(true);
-      return;
-    }
-    try {
-      await appAdapter.toggleMangaAutoFollow(mangaID);
-      await onlineLinksQuery.refetch();
-    } catch (err) {
-      console.error("Failed to toggle manga auto-follow:", err);
-    }
-  };
-
-  const offlineSourcesCount = (settings?.librarySources ?? []).filter(
-    (s) => s.enabled && s.status === "offline"
-  ).length;
-
-  useEffect(() => {
-    if (prevOfflineSourcesCountRef.current === null) {
-      prevOfflineSourcesCountRef.current = offlineSourcesCount;
-      if (offlineSourcesCount > 0) {
-        setShowOfflineToast(true);
+  const handleToggleAutoFollow = useCallback(
+    async (mangaID: string) => {
+      const link = onlineLinksMapRef.current.get(mangaID);
+      if (!link) {
+        setBatchLinkOpen(true);
+        return;
       }
-      return;
-    }
+      try {
+        await appAdapter.toggleMangaAutoFollow(mangaID);
+        await queryClient.invalidateQueries({ queryKey: ["mangaOnlineLinks"] });
+      } catch (err) {
+        console.error("Failed to toggle manga auto-follow:", err);
+      }
+    },
+    [queryClient]
+  );
 
-    if (offlineSourcesCount > 0 && prevOfflineSourcesCountRef.current === 0) {
-      setShowOfflineToast(true);
-    } else if (offlineSourcesCount === 0) {
-      setShowOfflineToast(false);
-    }
-
-    prevOfflineSourcesCountRef.current = offlineSourcesCount;
-  }, [offlineSourcesCount]);
+  const offlineSources = useMemo(
+    () => (settings?.librarySources ?? []).filter((s) => s.enabled && s.status === "offline"),
+    [settings?.librarySources]
+  );
+  const offlineSourcesCount = offlineSources.length;
+  const offlineSourcesSignature = useMemo(
+    () =>
+      offlineSources
+        .map((s) => s.id)
+        .sort()
+        .join(","),
+    [offlineSources]
+  );
+  const showOfflineToast =
+    offlineSourcesCount > 0 && dismissedOfflineSignature !== offlineSourcesSignature;
 
   const selectedLibrary = useMemo(() => {
-    return library.find((item) => item.id === selectedLibraryID) ?? null;
-  }, [library, selectedLibraryID]);
+    return selectedLibraryID ? libraryById.get(selectedLibraryID) ?? null : null;
+  }, [libraryById, selectedLibraryID]);
 
   const parentCollection = useMemo(() => {
     if (!selectedLibrary?.parentPath) return null;
@@ -403,6 +393,8 @@ export default function App() {
       }) ?? null
     );
   }, [library, selectedCollectionPath, selectedCollectionSourceID]);
+  const currentCollectionRef = useRef(currentCollection);
+  currentCollectionRef.current = currentCollection;
 
   const displayedItems = useMemo(() => {
     const availableChildrenCountMap = new Map<string, number>();
@@ -473,9 +465,10 @@ export default function App() {
   const filteredItems = useMemo(() => {
     if (!searchQuery.trim()) return displayedItems;
     const q = searchQuery.toLowerCase().trim();
-    return displayedItems.filter((item) =>
-      item.title.toLowerCase().includes(q) ||
-      item.relativePath.toLowerCase().includes(q)
+    return displayedItems.filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.relativePath.toLowerCase().includes(q)
     );
   }, [displayedItems, searchQuery]);
 
@@ -503,44 +496,41 @@ export default function App() {
     sourcesSignature?: string;
   } | null>(null);
 
-  const computeSourcesSignature = (sources?: LibrarySource[]) => {
-    if (!sources) return "";
-    return sources.map((s) => `${s.id}:${s.path}:${s.enabled}:${s.mangaCount || 0}`).join("|");
-  };
-
-  const handleOpenSettings = (tab: SettingsTab = "general") => {
-    const current = settingsQuery.data;
-    if (current) {
-      settingsBeforeOpenRef.current = {
-        thumbnailQuality: current.thumbnailQuality,
-        enableThumbnailCache: current.enableThumbnailCache,
-        sourcesSignature: computeSourcesSignature(current.librarySources),
-      };
-    }
-    setSettingsDefaultTab(tab);
-    setSettingsOpen(true);
-  };
-
-  const handleCloseSettings = (finalForm?: AppSettings) => {
-    setSettingsOpen(false);
-    const prev = settingsBeforeOpenRef.current;
-    const current = finalForm ?? settingsQuery.data ?? settings;
-    if (prev && current) {
-      const qualityChanged =
-        prev.thumbnailQuality !== current.thumbnailQuality ||
-        prev.enableThumbnailCache !== current.enableThumbnailCache;
-      const sourcesChanged =
-        prev.sourcesSignature !== computeSourcesSignature(current.librarySources);
-      if (qualityChanged || sourcesChanged) {
-        void queryClient.invalidateQueries({ queryKey: ["library"] });
+  const handleOpenSettings = useCallback(
+    (tab: SettingsTab = "general") => {
+      const current = queryClient.getQueryData<AppSettings>(["settings"]);
+      if (current) {
+        settingsBeforeOpenRef.current = {
+          thumbnailQuality: current.thumbnailQuality,
+          enableThumbnailCache: current.enableThumbnailCache,
+          sourcesSignature: computeSourcesSignature(current.librarySources),
+        };
       }
-    }
-    settingsBeforeOpenRef.current = null;
-  };
+      setSettingsDefaultTab(tab);
+      setSettingsOpen(true);
+    },
+    [queryClient]
+  );
 
-  const openSettingsWithTab = (tab: SettingsTab = "general") => {
-    handleOpenSettings(tab);
-  };
+  const handleCloseSettings = useCallback(
+    (finalForm?: AppSettings) => {
+      setSettingsOpen(false);
+      const prev = settingsBeforeOpenRef.current;
+      const current = finalForm ?? queryClient.getQueryData<AppSettings>(["settings"]);
+      if (prev && current) {
+        const qualityChanged =
+          prev.thumbnailQuality !== current.thumbnailQuality ||
+          prev.enableThumbnailCache !== current.enableThumbnailCache;
+        const sourcesChanged =
+          prev.sourcesSignature !== computeSourcesSignature(current.librarySources);
+        if (qualityChanged || sourcesChanged) {
+          void queryClient.invalidateQueries({ queryKey: ["library"] });
+        }
+      }
+      settingsBeforeOpenRef.current = null;
+    },
+    [queryClient]
+  );
 
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
@@ -564,20 +554,102 @@ export default function App() {
             if (selected) {
               void handleDroppedPaths([selected]);
             }
+          })
+          .catch((err) => {
+            console.error("Failed to select directory:", err);
           });
-        return;
-      }
-
-      if (e.key === "Escape" && settingsOpen) {
-        e.preventDefault();
-        handleCloseSettings();
-        return;
       }
     };
 
     window.addEventListener("keydown", handleGlobalKeyDown);
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
-  }, [settingsOpen, settings]);
+  }, [handleCloseSettings, handleDroppedPaths, handleOpenSettings, settingsOpen, t]);
+
+  const handleSelectSourceId = useCallback((sourceId: string) => {
+    setSelectedSourceID(sourceId);
+    setSelectedCollectionSourceID((prevCollectionSource) => {
+      if (prevCollectionSource && sourceId !== "all" && prevCollectionSource !== sourceId) {
+        setSelectedCollectionPath(null);
+        return null;
+      }
+      return prevCollectionSource;
+    });
+  }, []);
+
+  const handleOpenCollection = useCallback((collectionPath: string, sourceID?: string) => {
+    const normalizedSourceID = sourceID || "default";
+    libraryScrollSnapshotsRef.current.delete(
+      getCollectionViewKey(collectionPath, normalizedSourceID)
+    );
+    setSelectedCollectionPath(collectionPath);
+    setSelectedCollectionSourceID(normalizedSourceID);
+  }, []);
+
+  const handleOpenManga = useCallback((id: string) => {
+    const item = libraryByIdRef.current.get(id);
+    if (item && item.isAvailable === false) {
+      setOfflineMangaAlert(item);
+      return;
+    }
+    setSelectedLibraryID(id);
+  }, []);
+
+  const handleSelectLocalManga = useCallback(
+    (id: string) => {
+      const item = libraryByIdRef.current.get(id);
+      if (!item) {
+        setSelectedLibraryID(id);
+        return;
+      }
+      if (item.isAvailable === false) {
+        setOfflineMangaAlert(item);
+        return;
+      }
+      if (item.isCollection) {
+        handleOpenCollection(item.relativePath, item.sourceID);
+        return;
+      }
+      setSelectedLibraryID(id);
+    },
+    [handleOpenCollection]
+  );
+
+  const handleOpenDirectory = useCallback((id: string) => {
+    const item = libraryByIdRef.current.get(id);
+    if (item && item.isAvailable === false) {
+      setOfflineMangaAlert(item);
+      return;
+    }
+    void appAdapter.openDirectory(id).catch((err) => {
+      console.error("Failed to open directory:", err);
+    });
+  }, []);
+
+  const handleTogglePin = useCallback(
+    (id: string) => {
+      togglePinMutation.mutate(id);
+    },
+    [togglePinMutation]
+  );
+
+  const handleSaveScrollSnapshot = useCallback(
+    (snapshot: LibraryScrollSnapshot) => {
+      libraryScrollSnapshotsRef.current.set(libraryViewKey, snapshot);
+    },
+    [libraryViewKey]
+  );
+
+  const handleClearSearch = useCallback(() => {
+    setSearchQuery("");
+  }, []);
+
+  const handleOpenGeneralSettings = useCallback(() => {
+    handleOpenSettings("general");
+  }, [handleOpenSettings]);
+
+  const handleRetryLibrary = useCallback(() => {
+    void libraryQuery.refetch();
+  }, [libraryQuery]);
 
   const handleExitReader = () => {
     if (parentCollection) {
@@ -657,30 +729,23 @@ export default function App() {
           onCycleTheme={cycleTheme}
           onCycleLocale={cycleLocale}
           settingsOpen={settingsOpen}
-          onToggleSettings={() => openSettingsWithTab("general")}
+          onToggleSettings={() => handleOpenSettings("general")}
           selectedSourceId={selectedSourceID}
-          onSelectSourceId={setSelectedSourceID}
-          onOpenManageSources={() => openSettingsWithTab("sources")}
+          onSelectSourceId={handleSelectSourceId}
+          onOpenManageSources={() => handleOpenSettings("sources")}
           offlineSourcesCount={offlineSourcesCount}
           showOffline={showOffline}
           onToggleShowOffline={() => setShowOffline((prev) => !prev)}
           onRescan={() => scanLibraryMutation.mutate()}
           isRescanning={scanLibraryMutation.isPending}
           localMangaItems={library}
-          onSelectLocalManga={(id) => {
-            const item = library.find((i) => i.id === id);
-            if (item && item.isAvailable === false) {
-              setOfflineMangaAlert(item);
-              return;
-            }
-            setSelectedLibraryID(id);
-          }}
+          onSelectLocalManga={handleSelectLocalManga}
           onOpenOnlineSearch={(source, query) => {
             setOnlineSearchSource(source);
             setOnlineSearchQuery(query);
             setOnlineSearchOpen(true);
           }}
-          onOpenSettingsTab={(tab) => openSettingsWithTab(tab)}
+          onOpenSettingsTab={(tab) => handleOpenSettings(tab)}
         />
       )}
 
@@ -701,7 +766,6 @@ export default function App() {
           </div>
         ) : selectedLibraryID && readerQuery.data && settings ? (
           <ReaderController
-            jumpRequest={readerJumpRequest}
             manifest={readerQuery.data}
             mode={readerMode}
             onModeChange={setReaderMode}
@@ -712,7 +776,7 @@ export default function App() {
               }
             }}
             onExitReader={handleExitReader}
-            onOpenFullSettings={() => openSettingsWithTab("reader")}
+            onOpenFullSettings={() => handleOpenSettings("reader")}
           />
         ) : selectedLibraryID && readerQuery.data ? (
           <div className="flex h-full items-center justify-center bg-card/20 text-sm text-muted-foreground">
@@ -726,47 +790,24 @@ export default function App() {
                 items={filteredItems}
                 totalItemsCount={displayedItems.length}
                 searchQuery={searchQuery}
-                onClearSearch={() => setSearchQuery("")}
+                onClearSearch={handleClearSearch}
                 loading={libraryQuery.isLoading}
                 emptyLabel={t("library.empty")}
                 error={libraryQuery.isError ? t("library.loadFailed") : undefined}
-                onRetry={() => void libraryQuery.refetch()}
-                onOpenManga={(id) => {
-                  const item = library.find((i) => i.id === id);
-                  if (item && item.isAvailable === false) {
-                    setOfflineMangaAlert(item);
-                    return;
-                  }
-                  setSelectedLibraryID(id);
-                }}
-                onOpenCollection={(collectionPath, sourceID) => {
-                  const normalizedSourceID = sourceID || "default";
-                  libraryScrollSnapshotsRef.current.delete(
-                    getCollectionViewKey(collectionPath, normalizedSourceID)
-                  );
-                  setSelectedCollectionPath(collectionPath);
-                  setSelectedCollectionSourceID(normalizedSourceID);
-                }}
-                onOpenSettings={() => openSettingsWithTab("general")}
-                onTogglePin={(id) => togglePinMutation.mutate(id)}
+                onRetry={handleRetryLibrary}
+                onOpenManga={handleOpenManga}
+                onOpenCollection={handleOpenCollection}
+                onOpenSettings={handleOpenGeneralSettings}
+                onTogglePin={handleTogglePin}
                 onToggleCollection={setCollectionToToggle}
-                onOpenDirectory={(id) => {
-                  const item = library.find((i) => i.id === id);
-                  if (item && item.isAvailable === false) {
-                    setOfflineMangaAlert(item);
-                    return;
-                  }
-                  void appAdapter.openDirectory(id);
-                }}
+                onOpenDirectory={handleOpenDirectory}
                 sources={settings?.librarySources}
                 onlineLinksMap={onlineLinksMap}
                 onToggleAutoFollow={handleToggleAutoFollow}
                 onOpenOnlineSearch={handleOpenOnlineSearchForQuery}
                 onlineSearchEnabled={onlineSearchEnabled}
                 initialScrollSnapshot={libraryScrollSnapshotsRef.current.get(libraryViewKey)}
-                onSaveScrollSnapshot={(snapshot) => {
-                  libraryScrollSnapshotsRef.current.set(libraryViewKey, snapshot);
-                }}
+                onSaveScrollSnapshot={handleSaveScrollSnapshot}
               />
             </div>
           </div>
@@ -780,8 +821,8 @@ export default function App() {
           onClose={handleCloseSettings}
           settings={settings}
           onSave={async (nextSettings) => {
-              await settingsMutation.mutateAsync(nextSettings);
-            }}
+            await settingsMutation.mutateAsync(nextSettings);
+          }}
           version={versionQuery.data?.version}
           commit={versionQuery.data?.commit}
           defaultTab={settingsDefaultTab}
@@ -798,7 +839,7 @@ export default function App() {
         cancelLabel={t("library.confirm")}
         onConfirm={() => {
           setOfflineMangaAlert(null);
-          openSettingsWithTab("sources");
+          handleOpenSettings("sources");
         }}
         onCancel={() => setOfflineMangaAlert(null)}
       />
@@ -840,7 +881,6 @@ export default function App() {
         settings={settings}
         onDownloadStarted={() => {
           setSearchQuery("");
-          void onlineLinksQuery.refetch();
           void queryClient.invalidateQueries({ queryKey: ["mangaOnlineLinks"] });
         }}
       />
@@ -852,7 +892,7 @@ export default function App() {
         mangas={library}
         sources={settings?.librarySources}
         onLinksChanged={() => {
-          void onlineLinksQuery.refetch();
+          void queryClient.invalidateQueries({ queryKey: ["mangaOnlineLinks"] });
           void queryClient.invalidateQueries({ queryKey: ["library"] });
         }}
       />
@@ -860,7 +900,7 @@ export default function App() {
       {/* Unified Bottom-Right Notification Dock */}
       {(updateNotification ||
         dropToastMessage ||
-        (showOfflineToast && offlineSourcesCount > 0 && !selectedCollectionPath && !selectedLibraryID)) && (
+        (showOfflineToast && !selectedCollectionPath && !selectedLibraryID)) && (
         <div className="fixed bottom-5 right-5 z-50 flex flex-col-reverse gap-2.5 pointer-events-none items-end max-w-[calc(100vw-2.5rem)]">
           {/* Update Toast */}
           {updateNotification && (
@@ -868,7 +908,9 @@ export default function App() {
               update={updateNotification}
               onClose={() => setUpdateNotification(null)}
               onViewUpdate={(url) => {
-                void appAdapter.openURL(url);
+                void appAdapter.openURL(url).catch((err) => {
+                  console.error("Failed to open update URL:", err);
+                });
                 setUpdateNotification(null);
               }}
             />
@@ -894,14 +936,14 @@ export default function App() {
           )}
 
           {/* Offline Sources Warning Toast */}
-          {showOfflineToast && offlineSourcesCount > 0 && !selectedCollectionPath && !selectedLibraryID && (
+          {showOfflineToast && !selectedCollectionPath && !selectedLibraryID && (
             <OfflineToast
               offlineSourcesCount={offlineSourcesCount}
               showOffline={showOffline}
               isRescanning={scanLibraryMutation.isPending}
               onRescan={() => scanLibraryMutation.mutate()}
               onToggleShowOffline={() => setShowOffline((prev) => !prev)}
-              onClose={() => setShowOfflineToast(false)}
+              onClose={() => setDismissedOfflineSignature(offlineSourcesSignature)}
             />
           )}
         </div>

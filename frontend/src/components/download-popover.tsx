@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import {
   AlertCircle,
@@ -50,10 +51,21 @@ export function DownloadPopover({
   const { t } = useTranslation();
   const [selectedFilter, setSelectedFilter] = useState<TaskStatusFilter>("all");
   const [isLocalChecking, setIsLocalChecking] = useState(false);
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
   const [updateFeedback, setUpdateFeedback] = useState<{
     type: "success" | "none" | "error";
     count?: number;
   } | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+        feedbackTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const isCheckingUpdates = Boolean(checkProgress?.checking || isLocalChecking);
 
@@ -96,11 +108,18 @@ export function DownloadPopover({
   const showRetryAllFailed =
     Boolean(onResumeTask) &&
     failedTasks.length > 0 &&
-    (activeFilter === "failed" || activeFilter !== "paused");
+    (activeFilter === "all" || activeFilter === "failed");
   const showResumeAllPaused =
     Boolean(onResumeTask) &&
     pausedTasks.length > 0 &&
-    (activeFilter === "paused" || activeFilter !== "failed");
+    (activeFilter === "all" || activeFilter === "paused");
+
+  const virtualizer = useVirtualizer({
+    count: filteredTasks.length,
+    getScrollElement: () => scrollEl,
+    estimateSize: () => 74,
+    overscan: 6,
+  });
 
   const handleToggleFilter = (filter: TaskStatusFilter) => {
     if (filter !== "all" && statusCounts[filter] === 0) return;
@@ -125,6 +144,10 @@ export function DownloadPopover({
     if (isCheckingUpdates || !onCheckAllUpdates) return;
     setIsLocalChecking(true);
     setUpdateFeedback(null);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
     try {
       const res = await onCheckAllUpdates();
       const count = typeof res === "number" ? res : 0;
@@ -133,11 +156,13 @@ export function DownloadPopover({
       } else {
         setUpdateFeedback({ type: "none" });
       }
-    } catch {
+    } catch (err) {
+      console.warn("Failed to check followed manga updates:", err);
       setUpdateFeedback({ type: "error" });
     } finally {
       setIsLocalChecking(false);
-      window.setTimeout(() => {
+      feedbackTimerRef.current = window.setTimeout(() => {
+        feedbackTimerRef.current = null;
         setUpdateFeedback(null);
       }, 4000);
     }
@@ -385,162 +410,175 @@ export function DownloadPopover({
 
       {/* Tasks List */}
       {tasks.length > 0 ? (
-        <div className="max-h-[440px] overflow-y-auto p-2.5 space-y-2 divide-y divide-border/20">
-          {filteredTasks.map((task) => {
-            const pct =
-              task.totalPages > 0
-                ? Math.round((task.downloadedPages / task.totalPages) * 100)
-                : 0;
-            const isDownloading = task.status === "downloading";
-            const isPaused = task.status === "paused";
-            const isWaitingSource = task.status === "waiting_source";
-            const isCompleted = task.status === "completed";
-            const isFailed = task.status === "failed";
+        <div ref={setScrollEl} className="max-h-[440px] overflow-y-auto p-2.5">
+          <div className="relative w-full" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+            {virtualizer.getVirtualItems().map((virtualRow) => {
+              const task = filteredTasks[virtualRow.index];
+              if (!task) return null;
+              const pct =
+                task.totalPages > 0
+                  ? Math.round((task.downloadedPages / task.totalPages) * 100)
+                  : 0;
+              const isDownloading = task.status === "downloading";
+              const isPaused = task.status === "paused";
+              const isWaitingSource = task.status === "waiting_source";
+              const isCompleted = task.status === "completed";
+              const isFailed = task.status === "failed";
 
-            return (
-              <div key={task.id} className="pt-2 first:pt-0 space-y-1.5">
-                {/* Title & Status */}
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[10px] font-mono text-muted-foreground uppercase px-1 rounded bg-muted/60 border border-border/40 shrink-0">
-                        {task.source}
-                      </span>
-                      <span
-                        className="text-xs font-semibold text-foreground truncate"
-                        title={task.mangaTitle}
+              return (
+                <div
+                  key={task.id}
+                  data-index={virtualRow.index}
+                  ref={virtualizer.measureElement}
+                  className={cn(
+                    "absolute left-0 top-0 w-full space-y-1.5 pb-2",
+                    virtualRow.index > 0 && "border-t border-border/20 pt-2"
+                  )}
+                  style={{ transform: `translateY(${virtualRow.start}px)` }}
+                >
+                  {/* Title & Status */}
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-mono text-muted-foreground uppercase px-1 rounded bg-muted/60 border border-border/40 shrink-0">
+                          {task.source}
+                        </span>
+                        <span
+                          className="text-xs font-semibold text-foreground truncate"
+                          title={task.mangaTitle}
+                        >
+                          {task.mangaTitle}
+                        </span>
+                      </div>
+                      <p
+                        className="text-[11px] text-muted-foreground truncate"
+                        title={task.chapterTitle}
                       >
-                        {task.mangaTitle}
-                      </span>
+                        {task.chapterTitle}
+                      </p>
                     </div>
-                    <p
-                      className="text-[11px] text-muted-foreground truncate"
-                      title={task.chapterTitle}
+
+                    <span
+                      className={cn(
+                        "text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0",
+                        isDownloading && "text-primary bg-primary/10 font-semibold",
+                        isPaused && "text-amber-500 bg-amber-500/10",
+                        isWaitingSource && "text-sky-500 bg-sky-500/10",
+                        isCompleted && "text-emerald-500 bg-emerald-500/10",
+                        isFailed && "text-danger bg-danger/10"
+                      )}
                     >
-                      {task.chapterTitle}
-                    </p>
-                  </div>
-
-                  <span
-                    className={cn(
-                      "text-[10px] font-mono px-1.5 py-0.5 rounded shrink-0",
-                      isDownloading && "text-primary bg-primary/10 font-semibold",
-                      isPaused && "text-amber-500 bg-amber-500/10",
-                      isWaitingSource && "text-sky-500 bg-sky-500/10",
-                      isCompleted && "text-emerald-500 bg-emerald-500/10",
-                      isFailed && "text-danger bg-danger/10"
-                    )}
-                  >
-                    {isDownloading
-                      ? t("downloader.statusDownloading")
-                      : isPaused
-                      ? t("downloader.statusPaused")
-                      : isWaitingSource
-                      ? t("downloader.statusWaitingSource")
-                      : isCompleted
-                      ? t("downloader.statusCompleted")
-                      : isFailed
-                      ? t("downloader.statusFailed")
-                      : t("downloader.statusPending")}
-                  </span>
-                </div>
-
-                {/* Task Progress Bar */}
-                <div className="h-1 w-full bg-muted/60 rounded-full overflow-hidden">
-                  <div
-                    className={cn(
-                      "h-full transition-all duration-150 ease-out",
-                      isDownloading
-                        ? "bg-primary"
+                      {isDownloading
+                        ? t("downloader.statusDownloading")
+                        : isPaused
+                        ? t("downloader.statusPaused")
+                        : isWaitingSource
+                        ? t("downloader.statusWaitingSource")
                         : isCompleted
-                        ? "bg-emerald-500"
+                        ? t("downloader.statusCompleted")
                         : isFailed
-                        ? "bg-danger"
-                        : "bg-muted-foreground/40"
-                    )}
-                    style={{ width: `${pct}%` }}
-                  />
-                </div>
-
-                {/* Stats & Actions */}
-                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                  <div className="flex items-center gap-1.5 font-mono">
-                    <span>
-                      {task.downloadedPages}/{task.totalPages} {t("downloader.pages")}
+                        ? t("downloader.statusFailed")
+                        : t("downloader.statusPending")}
                     </span>
-                    {task.speed && isDownloading && (
-                      <>
-                        <span>·</span>
-                        <span className="text-foreground/80">{task.speed}</span>
-                      </>
-                    )}
-                    {task.errorMessage && (
-                      <span
-                        className="text-danger truncate max-w-[140px]"
-                        title={task.errorMessage}
-                      >
-                        {task.errorMessage}
-                      </span>
-                    )}
                   </div>
 
-                  <div className="flex items-center gap-1 shrink-0">
-                    {isDownloading && onPauseTask && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => onPauseTask(task.id)}
-                        className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
-                        title={t("downloader.pause")}
-                      >
-                        <Pause className="h-2.5 w-2.5" />
-                      </Button>
-                    )}
+                  {/* Task Progress Bar */}
+                  <div className="h-1 w-full bg-muted/60 rounded-full overflow-hidden">
+                    <div
+                      className={cn(
+                        "h-full transition-all duration-150 ease-out",
+                        isDownloading
+                          ? "bg-primary"
+                          : isCompleted
+                          ? "bg-emerald-500"
+                          : isFailed
+                          ? "bg-danger"
+                          : "bg-muted-foreground/40"
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
 
-                    {isPaused && onResumeTask && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => onResumeTask(task.id)}
-                        className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
-                        title={t("downloader.resume")}
-                      >
-                        <Play className="h-2.5 w-2.5" />
-                      </Button>
-                    )}
+                  {/* Stats & Actions */}
+                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                    <div className="flex items-center gap-1.5 font-mono">
+                      <span>
+                        {task.downloadedPages}/{task.totalPages} {t("downloader.pages")}
+                      </span>
+                      {task.speed && isDownloading && (
+                        <>
+                          <span>·</span>
+                          <span className="text-foreground/80">{task.speed}</span>
+                        </>
+                      )}
+                      {task.errorMessage && (
+                        <span
+                          className="text-danger truncate max-w-[140px]"
+                          title={task.errorMessage}
+                        >
+                          {task.errorMessage}
+                        </span>
+                      )}
+                    </div>
 
-                    {(isFailed || isWaitingSource) && onResumeTask && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => onResumeTask(task.id)}
-                        className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
-                        title={t("downloader.retry")}
-                      >
-                        <RotateCcw className="h-2.5 w-2.5" />
-                      </Button>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isDownloading && onPauseTask && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => onPauseTask(task.id)}
+                          className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                          title={t("downloader.pause")}
+                        >
+                          <Pause className="h-2.5 w-2.5" />
+                        </Button>
+                      )}
 
-                    {onCancelTask && (
-                      <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        onClick={() => onCancelTask(task.id)}
-                        className="h-5 w-5 p-0 text-muted-foreground hover:text-danger cursor-pointer"
-                        title={t("downloader.cancel")}
-                      >
-                        <X className="h-2.5 w-2.5" />
-                      </Button>
-                    )}
+                      {isPaused && onResumeTask && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => onResumeTask(task.id)}
+                          className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                          title={t("downloader.resume")}
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                        </Button>
+                      )}
+
+                      {(isFailed || isWaitingSource) && onResumeTask && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => onResumeTask(task.id)}
+                          className="h-5 w-5 p-0 text-muted-foreground hover:text-foreground cursor-pointer"
+                          title={t("downloader.retry")}
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                        </Button>
+                      )}
+
+                      {onCancelTask && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => onCancelTask(task.id)}
+                          className="h-5 w-5 p-0 text-muted-foreground hover:text-danger cursor-pointer"
+                          title={t("downloader.cancel")}
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center p-6 text-center space-y-2 text-muted-foreground">
@@ -557,7 +595,7 @@ export function DownloadPopover({
       {/* Footer */}
       {onOpenSettings && (
         <div className="flex items-center justify-between px-3 py-2 border-t border-border/40 bg-muted/10 text-[11px]">
-          <span className="text-muted-foreground/70 font-mono text-[10px]">PanelNeko Sync</span>
+          <span className="text-muted-foreground/70 font-mono text-[10px]">{t("app.title")}</span>
           <Button
             type="button"
             size="xs"

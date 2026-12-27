@@ -2,7 +2,10 @@ import type { AppSettings, Locale, ThemeMode } from "@/lib/contracts";
 import { isWailsEnvironment } from "@/lib/runtime";
 import { System } from "@wailsio/runtime";
 
-export function resolveLocale(settings: AppSettings, candidates?: ReadonlyArray<string>): Locale {
+export function resolveLocale(
+  settings: Pick<AppSettings, "localeMode" | "locale">,
+  candidates?: ReadonlyArray<string>
+): Locale {
   if (settings.localeMode === "manual") {
     if (settings.locale === "zh-CN" || settings.locale === "ja" || settings.locale === "en") {
       return settings.locale;
