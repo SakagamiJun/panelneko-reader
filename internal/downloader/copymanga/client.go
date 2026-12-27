@@ -3,10 +3,12 @@ package copymanga
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -18,14 +20,18 @@ import (
 
 	"github.com/sakagamijun/panelneko-reader/internal/contracts"
 	"github.com/sakagamijun/panelneko-reader/internal/crypto"
+	"github.com/sakagamijun/panelneko-reader/internal/logger"
 )
 
 const (
-	SiteName           = "copymanga"
-	DefaultAPIDomain   = "api.copy202601.com"
-	UserAgent          = "COPY/3.0.0"
-	DefaultTimeoutSecs = 15
-	Salt               = 1729
+	SiteName              = "copymanga"
+	DefaultAPIDomain      = "api.copy202601.com"
+	UserAgent             = "COPY/3.0.0"
+	DefaultTimeoutSecs    = 15
+	Salt                  = 1729
+	maxImageDownloadBytes = 50 * 1024 * 1024 // 50 MiB per page
+	maxPooledPageBufCap   = 2 * 1024 * 1024  // 2 MiB max capacity returned to sync.Pool
+	maxDrainResponseBytes = 64 * 1024
 )
 
 var bufferPool = sync.Pool{
@@ -77,7 +83,6 @@ type AccountStore interface {
 	SaveCopyMangaAccount(acc contracts.CopyMangaAccount) error
 	UpdateCopyMangaAccountLimited(username string, limitedAt int64) error
 	UpdateCopyMangaAccountToken(username string, token string, lastCheckedAt int64) error
-	DeleteCopyMangaAccount(username string) error
 }
 
 type Client struct {
@@ -149,6 +154,12 @@ func (c *Client) SetStore(s AccountStore) {
 	c.store = s
 }
 
+func (c *Client) getStore() AccountStore {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.store
+}
+
 func (c *Client) SetUserCredentials(username, encPassword string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -203,12 +214,6 @@ func (c *Client) SetAPIDomain(domain string) {
 	c.apiDomain = strings.TrimRight(domain, "/")
 }
 
-func (c *Client) SetToken(token string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.token = strings.TrimSpace(token)
-}
-
 // SetUserToken updates the user-configured token and the active token together.
 // Clearing it makes acquireToken fall back to the account pool. The cooldown is
 // only reset when the token actually changes so routine settings saves do not
@@ -259,19 +264,50 @@ type copyAPIResponse struct {
 	Results json.RawMessage `json:"results"`
 }
 
+func drainAndClose(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrainResponseBytes))
+	_ = body.Close()
+}
+
+func putPageBuffer(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() <= maxPooledPageBufCap {
+		buf.Reset()
+		pageBufferPool.Put(buf)
+	}
+}
+
 func (c *Client) paceRequest(ctx context.Context) error {
 	c.paceMu.Lock()
-	defer c.paceMu.Unlock()
+	now := time.Now()
+	var wait time.Duration
+	if !c.lastReqTime.IsZero() {
+		nextAllowed := c.lastReqTime.Add(1000 * time.Millisecond)
+		if nextAllowed.After(now) {
+			wait = nextAllowed.Sub(now)
+			c.lastReqTime = nextAllowed
+		} else {
+			c.lastReqTime = now
+		}
+	} else {
+		c.lastReqTime = now
+	}
+	c.paceMu.Unlock()
 
-	elapsed := time.Since(c.lastReqTime)
-	if elapsed < 1000*time.Millisecond {
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
 		select {
-		case <-time.After(1000*time.Millisecond - elapsed):
+		case <-timer.C:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	c.lastReqTime = time.Now()
 	return nil
 }
 
@@ -309,27 +345,29 @@ func (c *Client) getJSON(ctx context.Context, endpoint string, query url.Values,
 		}
 
 		if resp.StatusCode == 210 {
-			_ = resp.Body.Close()
+			drainAndClose(resp.Body)
 			c.markAccountLimited(username)
 			lastErr = fmt.Errorf("risk control 210: account rate-limited")
 			continue
 		}
 
 		if resp.StatusCode == 401 && username != "" {
-			_ = resp.Body.Close()
-			_, _ = c.lazyRefreshToken(ctx, username)
+			drainAndClose(resp.Body)
+			if _, refreshErr := c.lazyRefreshToken(ctx, username); refreshErr != nil {
+				logger.Get().Warn("CopyManga lazy token refresh failed for %s: %v", username, refreshErr)
+			}
 			lastErr = fmt.Errorf("token expired (401)")
 			continue
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = resp.Body.Close()
+			drainAndClose(resp.Body)
 			return fmt.Errorf("copymanga api error status %d", resp.StatusCode)
 		}
 
 		var base copyAPIResponse
 		err = json.NewDecoder(resp.Body).Decode(&base)
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 		if err != nil {
 			return fmt.Errorf("decode copymanga response: %w", err)
 		}
@@ -459,6 +497,42 @@ type chaptersRespData struct {
 	Total int                 `json:"total"`
 }
 
+type groupTarget struct {
+	pathWord string
+	name     string
+}
+
+func extractOrderedGroups(detail comicDetailData) []groupTarget {
+	if len(detail.Groups) == 0 {
+		return []groupTarget{{pathWord: "default", name: "话"}}
+	}
+	var targetGroups []groupTarget
+	if def, ok := detail.Groups["default"]; ok {
+		name := def.Name
+		if name == "" {
+			name = "话"
+		}
+		targetGroups = append(targetGroups, groupTarget{pathWord: "default", name: name})
+	}
+	if tb, ok := detail.Groups["tankobon"]; ok {
+		name := tb.Name
+		if name == "" {
+			name = "卷"
+		}
+		targetGroups = append(targetGroups, groupTarget{pathWord: "tankobon", name: name})
+	}
+	for k, v := range detail.Groups {
+		if k != "default" && k != "tankobon" {
+			name := v.Name
+			if name == "" {
+				name = k
+			}
+			targetGroups = append(targetGroups, groupTarget{pathWord: k, name: name})
+		}
+	}
+	return targetGroups
+}
+
 func (c *Client) GetMangaGroups(ctx context.Context, comicPathWord string) ([]string, error) {
 	q := url.Values{}
 	q.Set("platform", "1")
@@ -468,33 +542,10 @@ func (c *Client) GetMangaGroups(ctx context.Context, comicPathWord string) ([]st
 		return nil, err
 	}
 
-	var groups []string
-	if len(detail.Groups) > 0 {
-		if def, ok := detail.Groups["default"]; ok {
-			name := def.Name
-			if name == "" {
-				name = "话"
-			}
-			groups = append(groups, name)
-		}
-		if tb, ok := detail.Groups["tankobon"]; ok {
-			name := tb.Name
-			if name == "" {
-				name = "卷"
-			}
-			groups = append(groups, name)
-		}
-		for k, v := range detail.Groups {
-			if k != "default" && k != "tankobon" {
-				name := v.Name
-				if name == "" {
-					name = k
-				}
-				groups = append(groups, name)
-			}
-		}
-	} else {
-		groups = append(groups, "话")
+	ordered := extractOrderedGroups(detail)
+	groups := make([]string, 0, len(ordered))
+	for _, g := range ordered {
+		groups = append(groups, g.name)
 	}
 	return groups, nil
 }
@@ -508,39 +559,7 @@ func (c *Client) GetMangaChapters(ctx context.Context, comicPathWord string) ([]
 		return nil, err
 	}
 
-	type groupTarget struct {
-		pathWord string
-		name     string
-	}
-	var targetGroups []groupTarget
-
-	if len(detail.Groups) > 0 {
-		if def, ok := detail.Groups["default"]; ok {
-			name := def.Name
-			if name == "" {
-				name = "话"
-			}
-			targetGroups = append(targetGroups, groupTarget{pathWord: "default", name: name})
-		}
-		if tb, ok := detail.Groups["tankobon"]; ok {
-			name := tb.Name
-			if name == "" {
-				name = "卷"
-			}
-			targetGroups = append(targetGroups, groupTarget{pathWord: "tankobon", name: name})
-		}
-		for k, v := range detail.Groups {
-			if k != "default" && k != "tankobon" {
-				name := v.Name
-				if name == "" {
-					name = k
-				}
-				targetGroups = append(targetGroups, groupTarget{pathWord: k, name: name})
-			}
-		}
-	} else {
-		targetGroups = append(targetGroups, groupTarget{pathWord: "default", name: "话"})
-	}
+	targetGroups := extractOrderedGroups(detail)
 
 	limit := 100
 	var allChapters []contracts.OnlineMangaChapter
@@ -704,7 +723,11 @@ func (c *Client) GetStripedCDNURL(originalURL string, pageIndex int) string {
 		return originalURL
 	}
 
-	selected := healthyNodes[pageIndex%len(healthyNodes)]
+	idx := pageIndex % len(healthyNodes)
+	if idx < 0 {
+		idx += len(healthyNodes)
+	}
+	selected := healthyNodes[idx]
 	u.Host = selected.Host
 	return u.String()
 }
@@ -775,12 +798,12 @@ func (c *Client) downloadImageWithResolver(ctx context.Context, resolveURL func(
 
 		// Fail fast on 404 Not Found to avoid wasteful retries against missing assets
 		if resp.StatusCode == http.StatusNotFound {
-			_ = resp.Body.Close()
+			drainAndClose(resp.Body)
 			return fmt.Errorf("image not found (404): %s", targetURL)
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			_ = resp.Body.Close()
+			drainAndClose(resp.Body)
 			c.RecordCDNResult(targetURL, false)
 			lastErr = fmt.Errorf("image fetch status %d", resp.StatusCode)
 			continue
@@ -790,19 +813,23 @@ func (c *Client) downloadImageWithResolver(ctx context.Context, resolveURL func(
 		pageBuf.Reset()
 
 		bufPtr := bufferPool.Get().(*[]byte)
-		_, err = io.CopyBuffer(pageBuf, resp.Body, *bufPtr)
+		written, err := io.CopyBuffer(pageBuf, io.LimitReader(resp.Body, maxImageDownloadBytes+1), *bufPtr)
 		bufferPool.Put(bufPtr)
-		_ = resp.Body.Close()
+		drainAndClose(resp.Body)
 
 		if err != nil {
-			pageBufferPool.Put(pageBuf)
+			putPageBuffer(pageBuf)
 			c.RecordCDNResult(targetURL, false)
 			lastErr = err
 			continue
 		}
+		if written > maxImageDownloadBytes {
+			putPageBuffer(pageBuf)
+			return fmt.Errorf("image exceeds maximum allowed size (%d bytes): %s", maxImageDownloadBytes, targetURL)
+		}
 
 		_, err = pageBuf.WriteTo(writer)
-		pageBufferPool.Put(pageBuf)
+		putPageBuffer(pageBuf)
 		if err != nil {
 			return err
 		}
@@ -863,11 +890,18 @@ func (c *Client) loginWithAccount(ctx context.Context, username, password string
 	if err != nil {
 		return "", err
 	}
-	defer lresp.Body.Close()
+	defer drainAndClose(lresp.Body)
+
+	if lresp.StatusCode < 200 || lresp.StatusCode >= 300 {
+		return "", fmt.Errorf("login failed: http status %d", lresp.StatusCode)
+	}
 
 	var loginBase copyAPIResponse
 	if err := json.NewDecoder(lresp.Body).Decode(&loginBase); err != nil {
 		return "", err
+	}
+	if loginBase.Code != 0 && loginBase.Code != 200 {
+		return "", fmt.Errorf("login failed (code %d): %s", loginBase.Code, loginBase.Message)
 	}
 
 	var loginData struct {
@@ -919,9 +953,15 @@ func generateNaturalID() string {
 
 func generateRandomPassword() string {
 	const chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	maxIdx := big.NewInt(int64(len(chars)))
 	b := make([]byte, 12)
 	for i := range b {
-		b[i] = chars[rand.Intn(len(chars))]
+		n, err := cryptorand.Int(cryptorand.Reader, maxIdx)
+		if err != nil {
+			b[i] = chars[rand.Intn(len(chars))]
+		} else {
+			b[i] = chars[n.Int64()]
+		}
 	}
 	return string(b)
 }
@@ -962,7 +1002,12 @@ func (c *Client) registerAndSaveNewAccount(ctx context.Context) (contracts.CopyM
 			lastErr = err
 			continue
 		}
-		_ = resp.Body.Close()
+		statusCode := resp.StatusCode
+		drainAndClose(resp.Body)
+		if statusCode < 200 || statusCode >= 300 {
+			lastErr = fmt.Errorf("register status %d", statusCode)
+			continue
+		}
 
 		token, err := c.loginWithAccount(ctx, username, password)
 		if err != nil {
@@ -970,16 +1015,25 @@ func (c *Client) registerAndSaveNewAccount(ctx context.Context) (contracts.CopyM
 			continue
 		}
 
+		storedPassword := password
+		if encPwd, encErr := crypto.EncryptPassword(password, crypto.GetMachineID(), username); encErr == nil {
+			storedPassword = encPwd
+		} else {
+			logger.Get().Warn("Failed to encrypt auto-registered CopyManga password for %s: %v", username, encErr)
+		}
+
 		acc := contracts.CopyMangaAccount{
 			Username:      username,
-			Password:      password,
+			Password:      storedPassword,
 			Token:         token,
 			LimitedAt:     0,
 			LastCheckedAt: time.Now().Unix(),
 		}
 
-		if c.store != nil {
-			_ = c.store.SaveCopyMangaAccount(acc)
+		if st := c.getStore(); st != nil {
+			if err := st.SaveCopyMangaAccount(acc); err != nil {
+				logger.Get().Warn("Failed to save auto-registered CopyManga account %s: %v", username, err)
+			}
 		}
 
 		return acc, nil
@@ -991,126 +1045,126 @@ func (c *Client) registerAndSaveNewAccount(ctx context.Context) (contracts.CopyM
 	return contracts.CopyMangaAccount{}, fmt.Errorf("register account failed after 3 attempts")
 }
 
-// RegisterTemporaryAccount allows generating a guest account if risk control 210 occurs
-func (c *Client) RegisterTemporaryAccount(ctx context.Context) (string, error) {
-	acc, err := c.registerAndSaveNewAccount(ctx)
-	if err != nil {
-		return "", err
-	}
-	c.SetToken(acc.Token)
-	return acc.Token, nil
-}
-
 func (c *Client) acquireToken(ctx context.Context) (string, string, error) {
-	c.mu.RLock()
-	userToken := c.userConfiguredToken
-	userUsername := c.userUsername
-	userLimitedAt := c.userLimitedAt
-	c.mu.RUnlock()
-
-	now := time.Now().Unix()
-
-	// 1. If personal account is configured, check if its 60s cooldown has passed
-	if userToken != "" && (userLimitedAt == 0 || now-userLimitedAt > 60) {
-		return userToken, userUsername, nil
-	}
-
-	c.accountLock.Lock()
-
-	if c.store == nil {
-		c.accountLock.Unlock()
-		c.mu.RLock()
-		tok := c.token
-		c.mu.RUnlock()
-		return tok, "", nil
-	}
-
-	accounts, err := c.store.GetCopyMangaAccounts()
-	if err != nil {
-		c.accountLock.Unlock()
-		return "", "", err
-	}
-
-	// 1. 查找可用账号（冷却时间已过）
-	for _, a := range accounts {
-		if now-a.LimitedAt > 60 {
-			c.accountLock.Unlock() // 查到可用账号，立刻放锁返回
-			return a.Token, a.Username, nil
-		}
-	}
-
-	// 2. 账号不足 3 个，先放锁，获取注册互斥锁防并发冲破
-	if len(accounts) < 3 {
-		c.accountLock.Unlock()
-
-		c.registerMu.Lock()
-
-		// 双重检查：等待排队期间可能已被其他协程补齐
-		c.accountLock.Lock()
-		accounts, err = c.store.GetCopyMangaAccounts()
-		c.accountLock.Unlock()
-		if err != nil {
-			c.registerMu.Unlock()
+	for loopAttempt := 0; loopAttempt < 5; loopAttempt++ {
+		if err := ctx.Err(); err != nil {
 			return "", "", err
 		}
 
-		now = time.Now().Unix()
+		c.mu.RLock()
+		userToken := c.userConfiguredToken
+		userUsername := c.userUsername
+		userLimitedAt := c.userLimitedAt
+		c.mu.RUnlock()
+
+		now := time.Now().Unix()
+
+		// 1. If personal account is configured, check if its 60s cooldown has passed
+		if userToken != "" && (userLimitedAt == 0 || now-userLimitedAt > 60) {
+			return userToken, userUsername, nil
+		}
+
+		st := c.getStore()
+		if st == nil {
+			c.mu.RLock()
+			tok := c.token
+			c.mu.RUnlock()
+			return tok, "", nil
+		}
+
+		c.accountLock.Lock()
+		accounts, err := st.GetCopyMangaAccounts()
+		if err != nil {
+			c.accountLock.Unlock()
+			return "", "", err
+		}
+
+		// 1. Find an available account past cooldown
 		for _, a := range accounts {
-			if a.LimitedAt == 0 || now-a.LimitedAt > 60 {
-				c.registerMu.Unlock()
+			if now-a.LimitedAt > 60 {
+				c.accountLock.Unlock()
 				return a.Token, a.Username, nil
 			}
 		}
 
+		// 2. Pool has fewer than 3 accounts; serialize registration outside accountLock
 		if len(accounts) < 3 {
-			acc, err := c.registerAndSaveNewAccount(ctx)
-			c.registerMu.Unlock()
+			c.accountLock.Unlock()
+
+			c.registerMu.Lock()
+
+			c.accountLock.Lock()
+			accounts, err = st.GetCopyMangaAccounts()
+			c.accountLock.Unlock()
 			if err != nil {
+				c.registerMu.Unlock()
 				return "", "", err
 			}
-			return acc.Token, acc.Username, nil
+
+			now = time.Now().Unix()
+			for _, a := range accounts {
+				if a.LimitedAt == 0 || now-a.LimitedAt > 60 {
+					c.registerMu.Unlock()
+					return a.Token, a.Username, nil
+				}
+			}
+
+			if len(accounts) < 3 {
+				acc, regErr := c.registerAndSaveNewAccount(ctx)
+				c.registerMu.Unlock()
+				if regErr != nil {
+					return "", "", regErr
+				}
+				return acc.Token, acc.Username, nil
+			}
+
+			c.registerMu.Unlock()
+			continue
 		}
 
-		c.registerMu.Unlock()
-		return c.acquireToken(ctx)
-	}
+		// 3. All accounts cooling down; compute shortest wait and sleep without holding lock
+		var earliestLimitedAt int64
+		for _, a := range accounts {
+			if earliestLimitedAt == 0 || a.LimitedAt < earliestLimitedAt {
+				earliestLimitedAt = a.LimitedAt
+			}
+		}
+		if userToken != "" && userLimitedAt > 0 && (earliestLimitedAt == 0 || userLimitedAt < earliestLimitedAt) {
+			earliestLimitedAt = userLimitedAt
+		}
 
-	// 3. 全在冷却中，计算最短等待时间，先放锁，再等待
-	var earliestLimitedAt int64 = 0
-	for _, a := range accounts {
-		if earliestLimitedAt == 0 || a.LimitedAt < earliestLimitedAt {
-			earliestLimitedAt = a.LimitedAt
+		waitTime := time.Duration(60-(now-earliestLimitedAt)+1) * time.Second
+		if waitTime < 1*time.Second {
+			waitTime = 1 * time.Second
+		} else if waitTime > 60*time.Second {
+			waitTime = 60 * time.Second
+		}
+		c.accountLock.Unlock()
+
+		timer := time.NewTimer(waitTime)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return "", "", ctx.Err()
 		}
 	}
-	if userToken != "" && userLimitedAt > 0 && userLimitedAt < earliestLimitedAt {
-		earliestLimitedAt = userLimitedAt
-	}
 
-	waitTime := time.Duration(60-(now-earliestLimitedAt)+1) * time.Second
-	if waitTime < 1*time.Second {
-		waitTime = 1 * time.Second
-	} else if waitTime > 60*time.Second {
-		waitTime = 60 * time.Second
-	}
-	c.accountLock.Unlock() // 绝不占着锁睡觉
-
-	select {
-	case <-time.After(waitTime):
-		return c.acquireToken(ctx) // 等完冷却后重新获取
-	case <-ctx.Done():
-		return "", "", ctx.Err()
-	}
+	return "", "", fmt.Errorf("failed to acquire CopyManga token: all accounts rate-limited")
 }
 
 func (c *Client) markAccountLimited(username string) {
+	now := time.Now().Unix()
 	c.mu.Lock()
-	if c.userUsername != "" && c.userUsername == username {
-		c.userLimitedAt = time.Now().Unix()
+	if (c.userUsername != "" && c.userUsername == username) || (username == "" && c.userConfiguredToken != "") {
+		c.userLimitedAt = now
 	}
 	c.mu.Unlock()
 
-	if c.store != nil && username != "" {
-		_ = c.store.UpdateCopyMangaAccountLimited(username, time.Now().Unix())
+	if st := c.getStore(); st != nil && username != "" {
+		if err := st.UpdateCopyMangaAccountLimited(username, now); err != nil {
+			logger.Get().Warn("Failed to mark CopyManga account %s limited: %v", username, err)
+		}
 	}
 }
 
@@ -1139,10 +1193,11 @@ func (c *Client) lazyRefreshToken(ctx context.Context, username string) (string,
 		}
 	}
 
-	if c.store == nil {
+	st := c.getStore()
+	if st == nil {
 		return "", nil
 	}
-	accounts, err := c.store.GetCopyMangaAccounts()
+	accounts, err := st.GetCopyMangaAccounts()
 	if err != nil {
 		return "", err
 	}
@@ -1157,7 +1212,9 @@ func (c *Client) lazyRefreshToken(ctx context.Context, username string) (string,
 			if err != nil {
 				return "", err
 			}
-			_ = c.store.UpdateCopyMangaAccountToken(username, newToken, time.Now().Unix())
+			if updErr := st.UpdateCopyMangaAccountToken(username, newToken, time.Now().Unix()); updErr != nil {
+				logger.Get().Warn("Failed to persist refreshed CopyManga token for %s: %v", username, updErr)
+			}
 			return newToken, nil
 		}
 	}

@@ -3,8 +3,7 @@ package downloader
 import (
 	"bytes"
 	"encoding/xml"
-	"fmt"
-	"strings"
+	"strconv"
 )
 
 type ComicInfoOptions struct {
@@ -39,8 +38,7 @@ type comicInfoXML struct {
 }
 
 func BuildComicInfoXML(opts ComicInfoOptions) ([]byte, error) {
-	numStr := fmt.Sprintf("%.1f", opts.Number)
-	numStr = strings.TrimSuffix(numStr, ".0")
+	numStr := strconv.FormatFloat(opts.Number, 'f', -1, 64)
 
 	info := comicInfoXML{
 		Title:           opts.Title,

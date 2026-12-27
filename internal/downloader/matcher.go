@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -54,13 +55,20 @@ func ExtractChapterNumber(title string, fallback float64) float64 {
 }
 
 // FormatChapterFilename generates clean, standard filenames supporting integer and decimal chapters.
-// Example: 1.0 -> "001 - Title.cbz", 1.5 -> "001.5 - Title.cbz"
+// Example: 1.0 -> "001 - Title.cbz", 1.5 -> "001.5 - Title.cbz", 12.24 -> "012.24 - Title.cbz"
 func FormatChapterFilename(chNum float64, safeTitle string, ext string) string {
 	var numStr string
 	if chNum == math.Trunc(chNum) {
 		numStr = fmt.Sprintf("%03d", int(chNum))
 	} else {
-		numStr = fmt.Sprintf("%05.1f", chNum)
+		formatted := strconv.FormatFloat(chNum, 'f', -1, 64)
+		parts := strings.SplitN(formatted, ".", 2)
+		intPart, err := strconv.Atoi(parts[0])
+		if err == nil && len(parts) == 2 {
+			numStr = fmt.Sprintf("%03d.%s", intPart, parts[1])
+		} else {
+			numStr = formatted
+		}
 	}
 	if ext != "" && !strings.HasPrefix(ext, ".") {
 		ext = "." + ext
@@ -120,24 +128,6 @@ func SniffImageExtension(b []byte) string {
 	return ""
 }
 
-// DetectImageExtension determines the appropriate file extension for an image,
-// prioritizing the URL path extension, falling back to magic bytes sniffing, or returning a fallback.
-func DetectImageExtension(rawURL string, header []byte, fallback string) string {
-	if ext := DetectExtensionFromURL(rawURL); ext != "" {
-		return ext
-	}
-	if ext := SniffImageExtension(header); ext != "" {
-		return ext
-	}
-	if fallback != "" {
-		if !strings.HasPrefix(fallback, ".") {
-			return "." + fallback
-		}
-		return fallback
-	}
-	return ".webp"
-}
-
 // FormatPageFilename generates a 3-digit zero-padded filename with the given extension.
 // Example: (1, ".jpg") -> "001.jpg"
 func FormatPageFilename(pageIndex int, ext string) string {
@@ -174,8 +164,10 @@ func NormalizeChapterTitleForMatch(raw string) string {
 	// Normalize leading zeros in chapter indicators: e.g. 第01.5话 -> 第1.5话, #001 -> #1, 01.5 -> 1.5
 	s = leadingZeroRe.ReplaceAllString(s, "${1}${2}")
 
-	// Remove all whitespace
+	// Remove all whitespace (ASCII space, tab, CJK full-width space)
 	s = strings.ReplaceAll(s, " ", "")
+	s = strings.ReplaceAll(s, "\t", "")
+	s = strings.ReplaceAll(s, "\u3000", "")
 	s = strings.ToLower(s)
 
 	// Normalize prefix "第" (e.g. 第1.5话 -> 1.5话)
@@ -260,12 +252,12 @@ func MatchChapterTitle(onlineTitle, localTitle, localPath string) bool {
 			continue
 		}
 
-		// 3. Substring containment check with digit boundary safety
+		// 3. Substring containment check with digit boundary safety (rune count avoids single-CJK-char false positives)
 		// Only applied when at least one side does not have a conflicting explicit number
-		if len(onNorm) >= 3 && containsWordBounded(locNorm, onNorm) {
+		if utf8.RuneCountInString(onNorm) >= 3 && containsWordBounded(locNorm, onNorm) {
 			return true
 		}
-		if len(locNorm) >= 3 && containsWordBounded(onNorm, locNorm) {
+		if utf8.RuneCountInString(locNorm) >= 3 && containsWordBounded(onNorm, locNorm) {
 			return true
 		}
 	}
@@ -348,11 +340,4 @@ func LevenshteinSimilarity(s1, s2 string) float64 {
 		maxLen = l2
 	}
 	return 1.0 - float64(dist)/float64(maxLen)
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

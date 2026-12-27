@@ -20,15 +20,32 @@ import (
 	"github.com/sakagamijun/panelneko-reader/internal/store"
 )
 
-var sanitizeFilenameRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1F]`)
+var (
+	sanitizeFilenameRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1F]`)
+	windowsReservedRe  = regexp.MustCompile(`(?i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)`)
+)
 
-const chapterCompleteMarker = ".panelneko-complete"
+const (
+	chapterCompleteMarker = ".panelneko-complete"
+	maxFilenameRunes      = 180
+)
 
 func SanitizeFilename(name string) string {
 	clean := sanitizeFilenameRe.ReplaceAllString(name, "_")
 	clean = strings.TrimSpace(clean)
-	if clean == "" {
+	clean = strings.TrimRight(clean, ". ")
+	if clean == "" || clean == "." || clean == ".." {
 		return "Untitled"
+	}
+	if windowsReservedRe.MatchString(clean) {
+		clean = "_" + clean
+	}
+	runes := []rune(clean)
+	if len(runes) > maxFilenameRunes {
+		clean = strings.TrimRight(string(runes[:maxFilenameRunes]), ". ")
+		if clean == "" {
+			return "Untitled"
+		}
 	}
 	return clean
 }
@@ -36,6 +53,7 @@ func SanitizeFilename(name string) string {
 type runningTask struct {
 	taskID     string
 	cancel     context.CancelFunc
+	done       chan struct{}
 	downloaded atomic.Int32
 	totalPages atomic.Int32
 	terminal   atomic.Bool
@@ -60,6 +78,7 @@ type Manager struct {
 	speedFormatted       atomic.Pointer[string]
 	bytesPerSec          atomic.Uint64
 	stopTicker           chan struct{}
+	closeOnce            sync.Once
 }
 
 func NewManager(
@@ -67,10 +86,22 @@ func NewManager(
 	settingsService *settings.Service,
 	providers ...contracts.MangaProvider,
 ) *Manager {
+	return NewManagerWithContext(context.Background(), storeValue, settingsService, providers...)
+}
+
+func NewManagerWithContext(
+	parentCtx context.Context,
+	storeValue *store.SQLiteStore,
+	settingsService *settings.Service,
+	providers ...contracts.MangaProvider,
+) *Manager {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	st := settingsService.Get()
 	maxChapter := normalizeConcurrency(st.Downloader.MaxConcurrentDownloads)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parentCtx)
 	mgr := &Manager{
 		ctx:           ctx,
 		cancel:        cancel,
@@ -89,6 +120,7 @@ func NewManager(
 	}
 	emptyStr := ""
 	mgr.speedFormatted.Store(&emptyStr)
+	mgr.wg.Add(1)
 	go mgr.speedMonitorLoop()
 
 	return mgr
@@ -151,15 +183,6 @@ func (m *Manager) RecoverInterruptedTasks() error {
 	return nil
 }
 
-func (m *Manager) RegisterProvider(p contracts.MangaProvider) {
-	if p == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.providers[p.ID()] = p
-}
-
 func (m *Manager) GetProvider(id string) (contracts.MangaProvider, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -168,32 +191,32 @@ func (m *Manager) GetProvider(id string) (contracts.MangaProvider, bool) {
 }
 
 func (m *Manager) Close() {
-	m.mu.Lock()
-	m.onActiveTasksChanged = nil
-	if m.cancel != nil {
-		m.cancel()
-	}
-	for _, rt := range m.running {
-		rt.cancel()
-	}
-	m.mu.Unlock()
+	m.closeOnce.Do(func() {
+		m.mu.Lock()
+		m.onActiveTasksChanged = nil
+		if m.cancel != nil {
+			m.cancel()
+		}
+		for _, rt := range m.running {
+			rt.cancel()
+		}
+		m.mu.Unlock()
 
-	select {
-	case <-m.stopTicker:
-	default:
 		close(m.stopTicker)
-	}
-
-	m.wg.Wait()
+		m.wg.Wait()
+	})
 }
 
 func (m *Manager) speedMonitorLoop() {
+	defer m.wg.Done()
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-m.stopTicker:
+			return
+		case <-m.ctx.Done():
 			return
 		case <-ticker.C:
 			secBytes := m.totalBytesSec.Swap(0)
@@ -234,7 +257,9 @@ func (m *Manager) speedMonitorLoop() {
 
 				for _, s := range snapshots {
 					if s.totalPages > 0 {
-						_ = m.store.UpdateDownloadTaskProgress(s.id, s.downloaded, s.totalPages, speedStr)
+						if err := m.store.UpdateDownloadTaskProgress(s.id, s.downloaded, s.totalPages, speedStr); err != nil {
+							logger.Get().Warn("Failed to update download progress for %s: %v", s.id, err)
+						}
 					}
 				}
 				m.emit(contracts.EventDownloadTasksUpdated, nil)
@@ -247,22 +272,22 @@ func (m *Manager) speedMonitorLoop() {
 	}
 }
 
-func (m *Manager) flushTaskFinalState(taskID string, downloaded int, totalPages int, status contracts.DownloadTaskStatus, errorMsg string) {
-	m.mu.RLock()
-	if rt, ok := m.running[taskID]; ok {
+func (m *Manager) flushTaskFinalState(rt *runningTask, taskID string, downloaded int, totalPages int, status contracts.DownloadTaskStatus, errorMsg string) {
+	if rt != nil {
 		rt.terminal.Store(true)
 	}
-	m.mu.RUnlock()
 
-	if status == contracts.DownloadStatusCompleted {
-		if totalPages > 0 {
-			downloaded = totalPages
-		}
+	if status == contracts.DownloadStatusCompleted && totalPages > 0 {
+		downloaded = totalPages
 	}
 	if totalPages > 0 {
-		_ = m.store.UpdateDownloadTaskProgress(taskID, downloaded, totalPages, "")
+		if err := m.store.UpdateDownloadTaskProgress(taskID, downloaded, totalPages, ""); err != nil {
+			logger.Get().Warn("Failed to flush final download progress for %s: %v", taskID, err)
+		}
 	}
-	_ = m.store.UpdateDownloadTaskStatus(taskID, status, errorMsg)
+	if err := m.store.UpdateDownloadTaskStatus(taskID, status, errorMsg); err != nil {
+		logger.Get().Warn("Failed to flush final download status for %s: %v", taskID, err)
+	}
 	m.emit(contracts.EventDownloadTasksUpdated, nil)
 	m.emitProgress()
 }
@@ -311,9 +336,9 @@ func (m *Manager) CreateTasks(inputs []contracts.CreateDownloadTaskInput) ([]con
 	if err != nil {
 		return nil, err
 	}
-	existMap := make(map[string]contracts.DownloadTask)
+	existMap := make(map[string]contracts.DownloadTask, len(existing))
 	for _, t := range existing {
-		existMap[t.ChapterID] = t
+		existMap[t.ID] = t
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -321,7 +346,7 @@ func (m *Manager) CreateTasks(inputs []contracts.CreateDownloadTaskInput) ([]con
 
 	for _, in := range inputs {
 		taskID := fmt.Sprintf("%s-%s", in.Source, in.ChapterID)
-		if old, ok := existMap[in.ChapterID]; ok {
+		if old, ok := existMap[taskID]; ok {
 			if old.Status == contracts.DownloadStatusDownloading || old.Status == contracts.DownloadStatusPending {
 				continue
 			}
@@ -361,6 +386,7 @@ func (m *Manager) CreateTasks(inputs []contracts.CreateDownloadTaskInput) ([]con
 		if err := m.store.SaveDownloadTask(task); err != nil {
 			return nil, err
 		}
+		existMap[taskID] = task
 		created = append(created, task)
 		m.dispatchWorker(task)
 	}
@@ -386,6 +412,7 @@ func (m *Manager) dispatchWorker(task contracts.DownloadTask) {
 	rt := &runningTask{
 		taskID: task.ID,
 		cancel: cancel,
+		done:   make(chan struct{}),
 	}
 	rt.downloaded.Store(int32(task.DownloadedPages))
 	rt.totalPages.Store(int32(task.TotalPages))
@@ -399,10 +426,14 @@ func (m *Manager) dispatchWorker(task contracts.DownloadTask) {
 
 func (m *Manager) startWorker(ctx context.Context, rt *runningTask, task contracts.DownloadTask, sem chan struct{}) {
 	defer m.wg.Done()
+	defer close(rt.done)
 	defer func() {
 		m.mu.Lock()
-		_, wasRunning := m.running[task.ID]
-		delete(m.running, task.ID)
+		wasRunning := false
+		if current, ok := m.running[task.ID]; ok && current == rt {
+			delete(m.running, task.ID)
+			wasRunning = true
+		}
 		m.applyPendingConcurrencyLocked()
 		m.mu.Unlock()
 		m.emit(contracts.EventDownloadTasksUpdated, nil)
@@ -416,38 +447,42 @@ func (m *Manager) startWorker(ctx context.Context, rt *runningTask, task contrac
 	case sem <- struct{}{}:
 		defer func() { <-sem }()
 	case <-ctx.Done():
-		m.flushTaskFinalState(task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
+		m.flushTaskFinalState(rt, task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
 		return
 	}
 
 	if ctx.Err() != nil {
-		m.flushTaskFinalState(task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
+		m.flushTaskFinalState(rt, task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
 		return
 	}
 
-	_ = m.store.UpdateDownloadTaskStatus(task.ID, contracts.DownloadStatusDownloading, "")
+	if err := m.store.UpdateDownloadTaskStatus(task.ID, contracts.DownloadStatusDownloading, ""); err != nil {
+		logger.Get().Warn("Failed to mark download task %s downloading: %v", task.ID, err)
+	}
 	m.emit(contracts.EventDownloadTasksUpdated, nil)
 	m.emitProgress()
 
-	err := m.executeDownload(ctx, rt, task)
+	skipped, err := m.executeDownload(ctx, rt, task)
 	if err != nil {
 		if ctx.Err() != nil {
-			m.flushTaskFinalState(task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
+			m.flushTaskFinalState(rt, task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
 		} else {
 			latest, found, _ := m.store.GetDownloadTask(task.ID)
 			if found && latest.Status == contracts.DownloadStatusWaitingSource {
 				// Keep waiting_source status
 			} else {
-				m.flushTaskFinalState(task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusFailed, err.Error())
+				m.flushTaskFinalState(rt, task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusFailed, err.Error())
 			}
 		}
-	} else {
-		m.flushTaskFinalState(task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusCompleted, "")
+	} else if !skipped {
+		m.flushTaskFinalState(rt, task.ID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusCompleted, "")
 		interval := m.settings.Get().Downloader.ChapterIntervalSec
 		if interval > 0 && ctx.Err() == nil {
+			timer := time.NewTimer(time.Duration(interval) * time.Second)
 			select {
-			case <-time.After(time.Duration(interval) * time.Second):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 			}
 		}
 	}
@@ -484,8 +519,11 @@ func (m *Manager) resolveTargetDirectory(task contracts.DownloadTask) (string, e
 
 	// Health check target library source accessibility (handles offline NAS or unmounted drive)
 	fi, err := os.Stat(targetSource.Path)
-	if err != nil || !fi.IsDir() {
+	if err != nil {
 		return "", fmt.Errorf("target library source '%s' (%s) is offline or unreachable: %w", targetSource.Name, targetSource.Path, err)
+	}
+	if !fi.IsDir() {
+		return "", fmt.Errorf("target library source '%s' (%s) is not a directory", targetSource.Name, targetSource.Path)
 	}
 
 	if st.Downloader.DownloadSubPath != "" {
@@ -498,21 +536,26 @@ func (m *Manager) resolveTargetDirectory(task contracts.DownloadTask) (string, e
 	return targetSource.Path, nil
 }
 
-func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task contracts.DownloadTask) error {
+func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task contracts.DownloadTask) (bool, error) {
 	st := m.settings.Get()
 	downloadBaseDir, err := m.resolveTargetDirectory(task)
 	if err != nil {
-		_ = m.store.UpdateDownloadTaskStatus(task.ID, contracts.DownloadStatusWaitingSource, err.Error())
+		if updErr := m.store.UpdateDownloadTaskStatus(task.ID, contracts.DownloadStatusWaitingSource, err.Error()); updErr != nil {
+			logger.Get().Warn("Failed to mark download task %s waiting_source: %v", task.ID, updErr)
+		}
 		m.emit(contracts.EventDownloadTasksUpdated, nil)
 		m.emitProgress()
-		return err
+		return false, err
 	}
 
 	safeManga := SanitizeFilename(task.MangaTitle)
 	safeChapter := SanitizeFilename(task.ChapterTitle)
-	safeGroup := SanitizeFilename(task.ChapterGroup)
-	if strings.EqualFold(safeGroup, "default") {
-		safeGroup = ""
+	safeGroup := ""
+	if strings.TrimSpace(task.ChapterGroup) != "" {
+		safeGroup = SanitizeFilename(task.ChapterGroup)
+		if strings.EqualFold(safeGroup, "default") {
+			safeGroup = ""
+		}
 	}
 
 	var chapterDir string
@@ -534,8 +577,8 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 		if format == "folder" {
 			if total, ok := readChapterCompleteMarker(finalFilePath); ok && hasAllChapterPages(finalFilePath, total) {
 				logger.Get().Info("Skip downloading chapter %s (%s): already exists locally", task.ChapterTitle, finalFilePath)
-				m.flushTaskFinalState(task.ID, total, total, contracts.DownloadStatusCompleted, "")
-				return nil
+				m.flushTaskFinalState(rt, task.ID, total, total, contracts.DownloadStatusCompleted, "")
+				return true, nil
 			}
 		} else if fi, err := os.Stat(finalFilePath); err == nil && fi.Size() > 1024 {
 			totalPages := task.TotalPages
@@ -543,14 +586,14 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 				totalPages = 1
 			}
 			logger.Get().Info("Skip downloading chapter %s (%s): already exists locally", task.ChapterTitle, finalFilePath)
-			m.flushTaskFinalState(task.ID, totalPages, totalPages, contracts.DownloadStatusCompleted, "")
-			return nil
+			m.flushTaskFinalState(rt, task.ID, totalPages, totalPages, contracts.DownloadStatusCompleted, "")
+			return true, nil
 		}
 	}
 
 	provider, ok := m.GetProvider(task.Source)
 	if !ok {
-		return fmt.Errorf("unknown downloader source: %s", task.Source)
+		return false, fmt.Errorf("unknown downloader source: %s", task.Source)
 	}
 
 	if task.ChapterID == "" && task.MangaID != "" {
@@ -558,7 +601,9 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 			for _, ch := range chs {
 				if ch.Number == task.ChapterNumber || (task.ChapterTitle != "" && ch.Title == task.ChapterTitle) {
 					task.ChapterID = ch.ID
-					_ = m.store.UpdateDownloadTaskChapterID(task.ID, ch.ID)
+					if updErr := m.store.UpdateDownloadTaskChapterID(task.ID, ch.ID); updErr != nil {
+						logger.Get().Warn("Failed to persist resolved chapter ID for %s: %v", task.ID, updErr)
+					}
 					break
 				}
 			}
@@ -567,49 +612,54 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 
 	pageURLs, err := provider.GetChapterPages(ctx, task.MangaID, task.ChapterID)
 	if err != nil {
-		return fmt.Errorf("fetch chapter pages: %w", err)
+		return false, fmt.Errorf("fetch chapter pages: %w", err)
 	}
 
 	totalPages := len(pageURLs)
 	if totalPages == 0 {
-		return fmt.Errorf("no pages found for chapter")
+		return false, fmt.Errorf("no pages found for chapter")
 	}
 
 	existingPages := make(map[int]bool)
 	if format == "folder" {
 		if task.ForceOverwrite {
 			if err := os.RemoveAll(finalFilePath); err != nil {
-				return fmt.Errorf("clear chapter dir: %w", err)
+				return false, fmt.Errorf("clear chapter dir: %w", err)
 			}
 		} else {
 			existingPages = existingPageNumbers(finalFilePath, totalPages)
 			if len(existingPages) >= totalPages {
 				if err := writeChapterCompleteMarker(finalFilePath, totalPages); err != nil {
-					return fmt.Errorf("write chapter completion marker: %w", err)
+					return false, fmt.Errorf("write chapter completion marker: %w", err)
 				}
 				logger.Get().Info("Skip downloading chapter %s (%s): all pages already exist locally", task.ChapterTitle, finalFilePath)
-				m.flushTaskFinalState(task.ID, totalPages, totalPages, contracts.DownloadStatusCompleted, "")
-				return nil
+				m.flushTaskFinalState(rt, task.ID, totalPages, totalPages, contracts.DownloadStatusCompleted, "")
+				return true, nil
 			}
 		}
 	}
 
 	rt.totalPages.Store(int32(totalPages))
 	rt.downloaded.Store(int32(len(existingPages)))
-	_ = m.store.UpdateDownloadTaskProgress(task.ID, int(rt.downloaded.Load()), totalPages, "")
+	if err := m.store.UpdateDownloadTaskProgress(task.ID, int(rt.downloaded.Load()), totalPages, ""); err != nil {
+		logger.Get().Warn("Failed to save initial progress for %s: %v", task.ID, err)
+	}
 	m.emitProgress()
 
 	// Build ComicInfo.xml metadata
-	notesBytes, _ := json.Marshal(contracts.ComicInfoNotes{
+	notesBytes, err := json.Marshal(contracts.ComicInfoNotes{
 		Source:    task.Source,
 		MangaID:   task.MangaID,
 		ChapterID: task.ChapterID,
 	})
+	if err != nil {
+		logger.Get().Warn("Failed to encode ComicInfo notes for %s: %v", task.ID, err)
+	}
 	notesStr := string(notesBytes)
 
 	webURL := provider.ComicWebURL(task.MangaID)
 
-	xmlMetadata, _ := BuildComicInfoXML(ComicInfoOptions{
+	xmlMetadata, xmlErr := BuildComicInfoXML(ComicInfoOptions{
 		Series:          task.MangaTitle,
 		Title:           task.ChapterTitle,
 		Number:          task.ChapterNumber,
@@ -618,6 +668,9 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 		Web:             webURL,
 		Notes:           notesStr,
 	})
+	if xmlErr != nil {
+		logger.Get().Warn("Failed to build ComicInfo.xml for %s: %v", task.ID, xmlErr)
+	}
 
 	fetchImage := func(pCtx context.Context, pageIndex int, writer io.Writer) error {
 		if err := pCtx.Err(); err != nil {
@@ -638,14 +691,16 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 
 	if format == "folder" {
 		if err := os.MkdirAll(finalFilePath, 0o755); err != nil {
-			return fmt.Errorf("create chapter dir: %w", err)
+			return false, fmt.Errorf("create chapter dir: %w", err)
 		}
 		if len(xmlMetadata) > 0 {
-			_ = os.WriteFile(filepath.Join(finalFilePath, "ComicInfo.xml"), xmlMetadata, 0o644)
+			if err := os.WriteFile(filepath.Join(finalFilePath, "ComicInfo.xml"), xmlMetadata, 0o644); err != nil {
+				logger.Get().Warn("Failed to write ComicInfo.xml in %s: %v", finalFilePath, err)
+			}
 		}
 		for i := 0; i < totalPages; i++ {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, ctx.Err()
 			}
 			if existingPages[i+1] {
 				continue
@@ -659,17 +714,21 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 
 			f, fErr := os.Create(imgFile)
 			if fErr != nil {
-				return fErr
+				return false, fErr
 			}
 			dlErr := fetchImage(ctx, i, f)
-			_ = f.Close()
+			closeErr := f.Close()
 			if dlErr != nil {
 				_ = os.Remove(imgFile)
-				return dlErr
+				return false, dlErr
+			}
+			if closeErr != nil {
+				_ = os.Remove(imgFile)
+				return false, fmt.Errorf("close page %d: %w", i+1, closeErr)
 			}
 		}
 		if err := writeChapterCompleteMarker(finalFilePath, totalPages); err != nil {
-			return fmt.Errorf("write chapter completion marker: %w", err)
+			return false, fmt.Errorf("write chapter completion marker: %w", err)
 		}
 	} else {
 		pageNamer := func(pageIndex int) string {
@@ -684,11 +743,11 @@ func (m *Manager) executeDownload(ctx context.Context, rt *runningTask, task con
 			return FormatPageFilename(pageIndex+1, ext)
 		}
 		if err := StreamSaveCBZ(ctx, finalFilePath, xmlMetadata, totalPages, fetchImage, pageNamer); err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	return nil
+	return false, nil
 }
 
 func readChapterCompleteMarker(chapterDir string) (int, bool) {
@@ -743,49 +802,40 @@ func existingPageNumbers(chapterDir string, totalPages int) map[int]bool {
 
 type countingWriter struct {
 	w       io.Writer
-	written *atomic.Uint64
 	manager *Manager
 }
 
 func (c *countingWriter) Write(p []byte) (n int, err error) {
 	n, err = c.w.Write(p)
-	if n > 0 {
-		if c.written != nil {
-			c.written.Add(uint64(n))
-		}
-		if c.manager != nil {
-			c.manager.totalBytesSec.Add(uint64(n))
-		}
+	if n > 0 && c.manager != nil {
+		c.manager.totalBytesSec.Add(uint64(n))
 	}
 	return n, err
 }
 
 func (m *Manager) PauseTask(taskID string) error {
 	m.mu.Lock()
-	wasRunning := false
 	var rt *runningTask
 	if r, ok := m.running[taskID]; ok {
-		if r.terminal.Load() {
-			m.mu.Unlock()
-			return nil
-		}
 		rt = r
-		r.cancel()
-		delete(m.running, taskID)
-		m.applyPendingConcurrencyLocked()
-		wasRunning = true
+		if !r.terminal.Load() {
+			r.cancel()
+		}
 	}
 	m.mu.Unlock()
 
-	if wasRunning {
-		m.notifyActiveTasks()
-		m.flushTaskFinalState(taskID, int(rt.downloaded.Load()), int(rt.totalPages.Load()), contracts.DownloadStatusPaused, "")
-	} else {
-		_ = m.store.UpdateDownloadTaskStatus(taskID, contracts.DownloadStatusPaused, "")
-		m.emit(contracts.EventDownloadTasksUpdated, nil)
-		m.emitProgress()
+	if rt != nil {
+		// Wait for the running worker to stop writing and release its slot before returning.
+		<-rt.done
+		return nil
 	}
 
+	if err := m.store.UpdateDownloadTaskStatus(taskID, contracts.DownloadStatusPaused, ""); err != nil {
+		logger.Get().Warn("Failed to mark download task %s paused: %v", taskID, err)
+		return err
+	}
+	m.emit(contracts.EventDownloadTasksUpdated, nil)
+	m.emitProgress()
 	return nil
 }
 
@@ -795,7 +845,10 @@ func (m *Manager) ResumeTask(taskID string) error {
 		return fmt.Errorf("task not found: %s", taskID)
 	}
 
-	_ = m.store.UpdateDownloadTaskStatus(taskID, contracts.DownloadStatusPending, "")
+	if err := m.store.UpdateDownloadTaskStatus(taskID, contracts.DownloadStatusPending, ""); err != nil {
+		logger.Get().Warn("Failed to mark download task %s pending on resume: %v", taskID, err)
+		return err
+	}
 	m.dispatchWorker(t)
 	m.emit(contracts.EventDownloadTasksUpdated, nil)
 	m.emitProgress()
@@ -803,7 +856,9 @@ func (m *Manager) ResumeTask(taskID string) error {
 }
 
 func (m *Manager) CancelTask(taskID string) error {
-	_ = m.PauseTask(taskID)
+	if err := m.PauseTask(taskID); err != nil {
+		logger.Get().Warn("Failed to pause download task %s during cancel: %v", taskID, err)
+	}
 	err := m.store.DeleteDownloadTask(taskID)
 	m.emit(contracts.EventDownloadTasksUpdated, nil)
 	m.emitProgress()
@@ -828,7 +883,10 @@ func (m *Manager) ResumeWaitingTasks(sourceID string) {
 			if sourceID == "" || t.TargetSourceID == sourceID || t.TargetSourceID == "" {
 				dir, err := m.resolveTargetDirectory(t)
 				if err == nil && dir != "" {
-					_ = m.store.UpdateDownloadTaskStatus(t.ID, contracts.DownloadStatusPending, "")
+					if updErr := m.store.UpdateDownloadTaskStatus(t.ID, contracts.DownloadStatusPending, ""); updErr != nil {
+						logger.Get().Warn("Failed to resume waiting download task %s: %v", t.ID, updErr)
+						continue
+					}
 					t.Status = contracts.DownloadStatusPending
 					m.dispatchWorker(t)
 					resumedAny = true
@@ -848,7 +906,10 @@ func (m *Manager) RetryTask(taskID string) error {
 		return fmt.Errorf("task not found: %s", taskID)
 	}
 
-	_ = m.store.UpdateDownloadTaskStatus(taskID, contracts.DownloadStatusPending, "")
+	if err := m.store.UpdateDownloadTaskStatus(taskID, contracts.DownloadStatusPending, ""); err != nil {
+		logger.Get().Warn("Failed to mark download task %s pending on retry: %v", taskID, err)
+		return err
+	}
 	t.Status = contracts.DownloadStatusPending
 	m.dispatchWorker(t)
 	m.emit(contracts.EventDownloadTasksUpdated, nil)

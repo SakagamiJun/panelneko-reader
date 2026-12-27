@@ -3,6 +3,7 @@ package downloader
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,9 +51,12 @@ func TestDownloadManagerLifecycle(t *testing.T) {
 	mgr := NewManager(dbStore, settService, copyClient, klzClient)
 	defer mgr.Close()
 
+	var eventsMu sync.Mutex
 	var emittedEvents []string
 	mgr.SetEmitter(func(eventName string, payload any) {
+		eventsMu.Lock()
 		emittedEvents = append(emittedEvents, eventName)
+		eventsMu.Unlock()
 	})
 
 	inputs := []contracts.CreateDownloadTaskInput{

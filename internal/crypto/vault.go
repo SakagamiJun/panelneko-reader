@@ -14,16 +14,30 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 const vaultSalt = "PanelNeko-CopyManga-Vault-Salt-2026"
 
-// GetMachineID attempts to retrieve a stable, persistent hardware or OS identifier.
+var (
+	machineIDOnce   sync.Once
+	cachedMachineID string
+)
+
+// GetMachineID retrieves and caches a stable, persistent hardware or OS identifier.
 // Returns an empty string if extraction fails, allowing graceful fallback.
 func GetMachineID() string {
+	machineIDOnce.Do(func() {
+		cachedMachineID = detectMachineID()
+	})
+	return cachedMachineID
+}
+
+func detectMachineID() string {
 	switch runtime.GOOS {
 	case "darwin":
-		out, err := exec.Command("ioreg", "-rd1", "-c", "IOPlatformExpertDevice").Output()
+		cmd := exec.Command("ioreg", "-rd1", "-c", "IOPlatformExpertDevice")
+		out, err := cmd.Output()
 		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				if strings.Contains(line, "IOPlatformUUID") {
@@ -38,7 +52,9 @@ func GetMachineID() string {
 			}
 		}
 	case "windows":
-		out, err := exec.Command("reg", "query", `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography`, "/v", "MachineGuid").Output()
+		cmd := exec.Command("reg", "query", `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography`, "/v", "MachineGuid")
+		hideCommandWindow(cmd)
+		out, err := cmd.Output()
 		if err == nil {
 			for _, line := range strings.Split(string(out), "\n") {
 				if strings.Contains(line, "MachineGuid") {
