@@ -371,6 +371,8 @@ export function MangaBatchLinkDialog({
       onlineLatestNumber: -1,
       diffType: "in_sync",
       diffCount: 0,
+      latestOnlyCount: 0,
+      gapCount: 0,
       pendingChapters: [],
       recommendedPolicy: "latest_only",
     }));
@@ -519,6 +521,7 @@ export function MangaBatchLinkDialog({
           onlineTitle: match.title,
           autoFollow: true,
           followPolicy: policy,
+          lastCheckedAt: "",
           targetGroup: mangaGroups.get(item.mangaId) || "",
           baselineChapterNumber: baselineNum,
           baselineChapterTitle: baselineTitle,

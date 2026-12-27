@@ -180,10 +180,6 @@ export default function App() {
 
     const resolvedLocale = resolveLocale(settings, navigator.languages);
     void i18n.changeLanguage(resolvedLocale);
-    emitRuntimeEvent(EVENTS.LOCALE_RESOLVED, {
-      mode: settings.localeMode,
-      locale: resolvedLocale,
-    });
 
     applyTheme();
 
@@ -503,7 +499,7 @@ export default function App() {
 
   const settingsBeforeOpenRef = useRef<{
     thumbnailQuality?: string;
-    enableThumbnailCache?: boolean;
+    enableThumbnailCache?: boolean | null;
     sourcesSignature?: string;
   } | null>(null);
 

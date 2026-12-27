@@ -71,12 +71,6 @@ export function SettingsDialog({
   }, [onSave]);
 
   useEffect(() => {
-    if (open) {
-      appAdapter.getIsDevMode().then(setIsDevMode).catch(() => {});
-    }
-  }, [open]);
-
-  useEffect(() => {
     if (!settings) return;
     if (pendingSaveRef.current || saveInFlightRef.current > 0) {
       return;
@@ -344,12 +338,7 @@ export function SettingsDialog({
                 updateField={updateField}
                 version={version}
                 commit={commit}
-                onDevModeUnlocked={async () => {
-                  try {
-                    await appAdapter.setDevMode(true);
-                  } catch (err) {
-                    console.error("Failed to unlock dev mode on backend:", err);
-                  }
+                onDevModeUnlocked={() => {
                   setIsDevMode(true);
                   setActiveTab("developer");
                 }}

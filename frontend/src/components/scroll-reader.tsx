@@ -21,7 +21,7 @@ interface ScrollReaderProps {
   onMetricMeasured: (pageID: string, width: number, height: number) => void;
   pages: FlatReaderPage[];
   requestMetric: (page: FlatReaderPage | undefined) => void;
-  shortcuts?: Record<string, string>;
+  shortcuts?: Record<string, string | undefined>;
   filter?: ReaderFilter;
   rotation?: number;
   onToggleHUD?: () => void;

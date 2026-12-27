@@ -1,12 +1,18 @@
-import * as AppBindings from "@bindings/github.com/sakagamijun/panelneko-reader/app";
 import { Clipboard, Events, Window as WailsWindow } from "@wailsio/runtime";
+
+interface WailsRuntimeWindow extends Window {
+  _wails?: {
+    environment?: {
+      OS?: string;
+    };
+  };
+}
 
 export function isWailsEnvironment(): boolean {
   if (typeof window === "undefined") {
     return false;
   }
-  const win = window as any;
-  return Boolean(win._wails?.environment?.OS);
+  return Boolean((window as WailsRuntimeWindow)._wails?.environment?.OS);
 }
 
 export async function toggleWindowFullscreen(): Promise<void> {
@@ -14,8 +20,8 @@ export async function toggleWindowFullscreen(): Promise<void> {
     try {
       await WailsWindow.ToggleFullscreen();
       return;
-    } catch {
-      // Fallback to DOM fullscreen on failure
+    } catch (err) {
+      console.warn("Wails ToggleFullscreen failed, falling back to DOM fullscreen:", err);
     }
   }
 
@@ -28,34 +34,13 @@ export async function toggleWindowFullscreen(): Promise<void> {
   }
 }
 
-export async function isWindowFullscreen(): Promise<boolean> {
-  if (isWailsEnvironment()) {
-    try {
-      return await WailsWindow.IsFullscreen();
-    } catch {
-      // Fallback
-    }
+export function emitRuntimeEvent(eventName: string, payload: unknown): void {
+  if (!isWailsEnvironment()) {
+    return;
   }
-
-  if (typeof document === "undefined") {
-    return false;
-  }
-
-  return Boolean(
-    document.fullscreenElement ||
-      (typeof window.matchMedia === "function" &&
-        window.matchMedia("(display-mode: fullscreen)").matches)
-  );
-}
-
-export function getWailsApp() {
-  return isWailsEnvironment() ? AppBindings : null;
-}
-
-export function emitRuntimeEvent(eventName: string, payload: unknown) {
-  if (isWailsEnvironment()) {
-    void Events.Emit(eventName as any, payload as any);
-  }
+  void Events.Emit(eventName, payload).catch((err) => {
+    console.warn(`Failed to emit runtime event "${eventName}":`, err);
+  });
 }
 
 export async function copyToClipboard(text: string): Promise<void> {
@@ -63,12 +48,27 @@ export async function copyToClipboard(text: string): Promise<void> {
     try {
       await Clipboard.SetText(text);
       return;
-    } catch {
-      // Fallback
+    } catch (err) {
+      console.warn("Wails Clipboard.SetText failed, falling back to navigator.clipboard:", err);
     }
   }
 
   if (typeof navigator !== "undefined" && navigator.clipboard) {
     await navigator.clipboard.writeText(text);
   }
+}
+
+export async function readFromClipboard(): Promise<string> {
+  if (isWailsEnvironment()) {
+    try {
+      return (await Clipboard.Text()) ?? "";
+    } catch (err) {
+      console.warn("Wails Clipboard.Text failed, falling back to navigator.clipboard:", err);
+    }
+  }
+
+  if (typeof navigator !== "undefined" && navigator.clipboard) {
+    return await navigator.clipboard.readText();
+  }
+  return "";
 }

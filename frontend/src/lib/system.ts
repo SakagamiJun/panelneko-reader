@@ -4,7 +4,10 @@ import { System } from "@wailsio/runtime";
 
 export function resolveLocale(settings: AppSettings, candidates?: ReadonlyArray<string>): Locale {
   if (settings.localeMode === "manual") {
-    return settings.locale;
+    if (settings.locale === "zh-CN" || settings.locale === "ja" || settings.locale === "en") {
+      return settings.locale;
+    }
+    return "en";
   }
 
   const locales = candidates && candidates.length > 0 ? candidates : navigator.languages;

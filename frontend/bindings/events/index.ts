@@ -34,11 +34,6 @@ export const FollowedUpdateCheckProgress = "followed_update:check_progress";
 export const LibraryUpdated = "library:updated";
 
 /**
- * Name of the custom event "locale:resolved".
- */
-export const LocaleResolved = "locale:resolved";
-
-/**
  * Name of the custom event "settings:updated".
  */
 export const SettingsUpdated = "settings:updated";

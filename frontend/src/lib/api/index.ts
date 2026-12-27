@@ -1,182 +1,272 @@
-import { getWailsApp } from "@/lib/runtime";
-import type { AppAdapter } from "@/lib/api/adapter";
-import { MockAdapter } from "@/lib/api/mock-adapter";
-import { WailsAdapter } from "@/lib/api/wails-adapter";
+import * as App from "@bindings/github.com/sakagamijun/panelneko-reader/app";
+import * as Models from "@bindings/github.com/sakagamijun/panelneko-reader/internal/contracts/models";
+import { Browser, Dialogs, Events } from "@wailsio/runtime";
+import { i18n } from "@/lib/i18n";
+import { isWailsEnvironment } from "@/lib/runtime";
+import type {
+  AppSettings,
+  AppVersionInfo,
+  CopyMangaAccount,
+  CopyMangaAccountImportResult,
+  CopyMangaAccountInput,
+  CopyMangaLoginResult,
+  CreateDownloadTaskInput,
+  DevInfo,
+  DownloadProgress,
+  DownloadTask,
+  DroppedSourcesResult,
+  FollowedUpdateCheckProgress,
+  LibraryManga,
+  LibrarySource,
+  MangaLinkPreviewInput,
+  MangaLinkPreviewItem,
+  MangaOnlineLink,
+  OnlineMangaChapter,
+  OnlineMangaItem,
+  OnlineSearchResult,
+  ReaderManifest,
+  ReaderProgress,
+  UpdateCheckResult,
+} from "@/lib/contracts";
 
-const mockAdapter = new MockAdapter();
-const wailsAdapter = new WailsAdapter();
-
-function currentAdapter(): AppAdapter {
-  return getWailsApp() ? wailsAdapter : mockAdapter;
+export interface SelectDirectoryOptions {
+  title?: string;
+  defaultDirectory?: string;
 }
 
-export const appAdapter: AppAdapter = {
-  get mode() {
-    return currentAdapter().mode;
+function normalizeManifest(manifest: Models.ReaderManifest): ReaderManifest {
+  const chapters = (manifest.chapters ?? []).map((ch) => ({
+    ...ch,
+    pages: ch.pages ?? [],
+  }));
+  return {
+    ...manifest,
+    chapters,
+  };
+}
+
+export const appAdapter = {
+  async getSettings(): Promise<AppSettings> {
+    return (await App.GetSettings()) as unknown as AppSettings;
   },
-  getSettings() {
-    return currentAdapter().getSettings();
+
+  async updateSettings(input: AppSettings): Promise<AppSettings> {
+    return (await App.UpdateSettings(Models.AppSettings.createFrom(input))) as unknown as AppSettings;
   },
-  updateSettings(input) {
-    return currentAdapter().updateSettings(input);
+
+  async listLibraryManga(): Promise<LibraryManga[]> {
+    return (await App.ListLibraryManga()) ?? [];
   },
-  listLibraryManga() {
-    return currentAdapter().listLibraryManga();
+
+  async scanLibrary(): Promise<LibraryManga[]> {
+    return (await App.ScanLibrary()) ?? [];
   },
-  getReaderManifest(mangaID) {
-    return currentAdapter().getReaderManifest(mangaID);
+
+  async getReaderManifest(mangaID: string): Promise<ReaderManifest> {
+    return normalizeManifest(await App.GetReaderManifest(mangaID));
   },
-  getReaderProgress(mangaID) {
-    return currentAdapter().getReaderProgress(mangaID);
+
+  async getReaderProgress(mangaID: string): Promise<ReaderProgress> {
+    return await App.GetReaderProgress(mangaID);
   },
-  updateReaderProgress(input) {
-    return currentAdapter().updateReaderProgress(input);
+
+  async updateReaderProgress(input: ReaderProgress): Promise<ReaderProgress> {
+    return await App.UpdateReaderProgress(Models.ReaderProgress.createFrom(input));
   },
-  getAppVersion() {
-    return currentAdapter().getAppVersion();
+
+  async getAppVersion(): Promise<AppVersionInfo> {
+    return await App.GetAppVersion();
   },
-  selectDirectory(options) {
-    return currentAdapter().selectDirectory(options);
+
+  async selectDirectory(options?: SelectDirectoryOptions): Promise<string> {
+    if (!isWailsEnvironment()) {
+      return "";
+    }
+    const selected = await Dialogs.OpenFile({
+      CanChooseDirectories: true,
+      CanChooseFiles: true,
+      CanCreateDirectories: true,
+      Title: options?.title || i18n.t("library.openFileOrFolder"),
+      Directory: options?.defaultDirectory || undefined,
+    });
+    return selected || "";
   },
-  togglePin(mangaID) {
-    return currentAdapter().togglePin(mangaID);
+
+  async togglePin(mangaID: string): Promise<boolean> {
+    return (await App.TogglePin(mangaID)) ?? false;
   },
-  toggleCollection(mangaID) {
-    return currentAdapter().toggleCollection(mangaID);
+
+  async toggleCollection(mangaID: string): Promise<boolean> {
+    return (await App.ToggleCollection(mangaID)) ?? false;
   },
-  openDirectory(mangaID) {
-    return currentAdapter().openDirectory(mangaID);
+
+  async openDirectory(mangaID: string): Promise<void> {
+    await App.OpenDirectory(mangaID);
   },
-  subscribe(eventName, callback) {
-    return currentAdapter().subscribe(eventName, callback);
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    return await App.CheckForUpdates();
   },
-  checkForUpdates() {
-    return currentAdapter().checkForUpdates();
+
+  async openURL(url: string): Promise<void> {
+    if (isWailsEnvironment()) {
+      await Browser.OpenURL(url);
+      return;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
   },
-  openURL(url) {
-    return currentAdapter().openURL(url);
+
+  async getThumbnailCacheSize(): Promise<number> {
+    return (await App.GetThumbnailCacheSize()) ?? 0;
   },
-  getThumbnailCacheSize() {
-    return currentAdapter().getThumbnailCacheSize();
+
+  async clearThumbnailCache(): Promise<void> {
+    await App.ClearThumbnailCache();
   },
-  clearThumbnailCache() {
-    return currentAdapter().clearThumbnailCache();
+
+  async addLibrarySource(source: LibrarySource): Promise<AppSettings> {
+    return (await App.AddLibrarySource(Models.LibrarySource.createFrom(source))) as unknown as AppSettings;
   },
-  addLibrarySource(source) {
-    return currentAdapter().addLibrarySource(source);
+
+  async addDroppedSources(paths: string[]): Promise<DroppedSourcesResult> {
+    const res = await App.AddDroppedSources(paths);
+    return { ...res, addedPaths: res.addedPaths ?? [] };
   },
-  addDroppedSources(paths) {
-    return currentAdapter().addDroppedSources(paths);
+
+  async removeLibrarySource(sourceID: string): Promise<AppSettings> {
+    return (await App.RemoveLibrarySource(sourceID)) as unknown as AppSettings;
   },
-  removeLibrarySource(sourceID) {
-    return currentAdapter().removeLibrarySource(sourceID);
+
+  async updateLibrarySource(source: LibrarySource): Promise<AppSettings> {
+    return (await App.UpdateLibrarySource(Models.LibrarySource.createFrom(source))) as unknown as AppSettings;
   },
-  updateLibrarySource(source) {
-    return currentAdapter().updateLibrarySource(source);
+
+  async relocateLibrarySource(sourceID: string, newPath: string): Promise<AppSettings> {
+    return (await App.RelocateLibrarySource(sourceID, newPath)) as unknown as AppSettings;
   },
-  relocateLibrarySource(sourceID, newPath) {
-    return currentAdapter().relocateLibrarySource(sourceID, newPath);
+
+  async rescanSource(sourceID: string): Promise<void> {
+    await App.RescanSource(sourceID);
   },
-  rescanSource(sourceID) {
-    return currentAdapter().rescanSource(sourceID);
+
+  async searchOnlineManga(source: string, query: string, page = 1, limit = 20): Promise<OnlineSearchResult> {
+    const res = await App.SearchOnlineManga(source, query, page, limit);
+    return { ...res, items: res.items ?? [] };
   },
-  scanLibrary() {
-    return currentAdapter().scanLibrary();
+
+  async getOnlineMangaChapters(source: string, mangaID: string, mangaTitle = ""): Promise<OnlineMangaChapter[]> {
+    return (await App.GetOnlineMangaChapters(source, mangaID, mangaTitle)) ?? [];
   },
-  searchOnlineManga(source, query, page, limit) {
-    return currentAdapter().searchOnlineManga(source, query, page, limit);
+
+  async getOnlineMangaGroups(source: string, mangaID: string): Promise<string[]> {
+    return (await App.GetOnlineMangaGroups(source, mangaID)) ?? [];
   },
-  getOnlineMangaChapters(source, mangaID, mangaTitle = "") {
-    return currentAdapter().getOnlineMangaChapters(source, mangaID, mangaTitle);
+
+  async createDownloadTasks(inputs: CreateDownloadTaskInput[]): Promise<DownloadTask[]> {
+    const payload = inputs.map((item) => Models.CreateDownloadTaskInput.createFrom(item));
+    return ((await App.CreateDownloadTasks(payload)) ?? []) as unknown as DownloadTask[];
   },
-  getOnlineMangaGroups(source, mangaID) {
-    return currentAdapter().getOnlineMangaGroups(source, mangaID);
+
+  async pauseDownloadTask(taskID: string): Promise<void> {
+    await App.PauseDownloadTask(taskID);
   },
-  createDownloadTasks(inputs) {
-    return currentAdapter().createDownloadTasks(inputs);
+
+  async resumeDownloadTask(taskID: string): Promise<void> {
+    await App.ResumeDownloadTask(taskID);
   },
-  pauseDownloadTask(taskID) {
-    return currentAdapter().pauseDownloadTask(taskID);
+
+  async cancelDownloadTask(taskID: string): Promise<void> {
+    await App.CancelDownloadTask(taskID);
   },
-  resumeDownloadTask(taskID) {
-    return currentAdapter().resumeDownloadTask(taskID);
+
+  async getDownloadTasks(): Promise<DownloadTask[]> {
+    return ((await App.GetDownloadTasks()) ?? []) as unknown as DownloadTask[];
   },
-  cancelDownloadTask(taskID) {
-    return currentAdapter().cancelDownloadTask(taskID);
+
+  async clearCompletedDownloadTasks(): Promise<void> {
+    await App.ClearCompletedDownloadTasks();
   },
-  getDownloadTasks() {
-    return currentAdapter().getDownloadTasks();
+
+  async getDownloadProgress(): Promise<DownloadProgress> {
+    return await App.GetDownloadProgress();
   },
-  clearCompletedDownloadTasks() {
-    return currentAdapter().clearCompletedDownloadTasks();
+
+  async retryDownloadTask(taskID: string): Promise<void> {
+    await App.RetryDownloadTask(taskID);
   },
-  getDownloadProgress() {
-    return currentAdapter().getDownloadProgress();
+
+  async matchLocalManga(mangaID: string, provider: string): Promise<OnlineMangaItem[]> {
+    return (await App.MatchLocalManga(mangaID, provider)) ?? [];
   },
-  retryDownloadTask(taskID) {
-    return currentAdapter().retryDownloadTask(taskID);
+
+  async linkMangaOnline(input: MangaOnlineLink): Promise<void> {
+    await App.LinkMangaOnline(Models.MangaOnlineLink.createFrom(input));
   },
-  matchLocalManga(mangaID, provider) {
-    return currentAdapter().matchLocalManga(mangaID, provider);
+
+  async unlinkMangaOnline(mangaID: string): Promise<void> {
+    await App.UnlinkMangaOnline(mangaID);
   },
-  linkMangaOnline(input) {
-    return currentAdapter().linkMangaOnline(input);
+
+  async previewMangaLink(input: MangaLinkPreviewInput): Promise<MangaLinkPreviewItem> {
+    const res = await App.PreviewMangaLink(Models.MangaLinkPreviewInput.createFrom(input));
+    return { ...res, pendingChapters: res.pendingChapters ?? [] };
   },
-  getMangaOnlineLink(mangaID) {
-    return currentAdapter().getMangaOnlineLink(mangaID);
+
+  async checkAllFollowedUpdates(): Promise<number> {
+    return (await App.CheckAllFollowedUpdates()) ?? 0;
   },
-  unlinkMangaOnline(mangaID) {
-    return currentAdapter().unlinkMangaOnline(mangaID);
+
+  async getFollowedUpdateCheckStatus(): Promise<FollowedUpdateCheckProgress> {
+    return await App.GetFollowedUpdateCheckStatus();
   },
-  previewMangaLink(input) {
-    return currentAdapter().previewMangaLink(input);
+
+  async openLogDirectory(): Promise<void> {
+    await App.OpenLogDirectory();
   },
-  previewBatchMangaLinks(inputs) {
-    return currentAdapter().previewBatchMangaLinks(inputs);
+
+  async toggleMangaAutoFollow(mangaID: string): Promise<boolean> {
+    return (await App.ToggleMangaAutoFollow(mangaID)) ?? false;
   },
-  checkMangaUpdates(mangaID) {
-    return currentAdapter().checkMangaUpdates(mangaID);
+
+  async getAllMangaOnlineLinks(): Promise<MangaOnlineLink[]> {
+    return (await App.GetAllMangaOnlineLinks()) ?? [];
   },
-  checkAllFollowedUpdates() {
-    return currentAdapter().checkAllFollowedUpdates();
+
+  async loginCopyManga(username: string, password: string): Promise<CopyMangaLoginResult> {
+    return await App.LoginCopyManga(username, password);
   },
-  getFollowedUpdateCheckStatus() {
-    return currentAdapter().getFollowedUpdateCheckStatus();
+
+  async logoutCopyManga(): Promise<void> {
+    await App.LogoutCopyManga();
   },
-  openLogDirectory() {
-    return currentAdapter().openLogDirectory();
+
+  async getDevInfo(): Promise<DevInfo> {
+    return await App.GetDevInfo();
   },
-  toggleMangaAutoFollow(mangaID) {
-    return currentAdapter().toggleMangaAutoFollow(mangaID);
+
+  async getCopyMangaAccounts(): Promise<CopyMangaAccount[]> {
+    return (await App.GetCopyMangaAccounts()) ?? [];
   },
-  getAllMangaOnlineLinks() {
-    return currentAdapter().getAllMangaOnlineLinks();
+
+  async addCopyMangaAccount(username: string, password: string, token: string): Promise<void> {
+    await App.AddCopyMangaAccount(username, password, token);
   },
-  loginCopyManga(username, password) {
-    return currentAdapter().loginCopyManga(username, password);
+
+  async deleteCopyMangaAccount(username: string): Promise<void> {
+    await App.DeleteCopyMangaAccount(username);
   },
-  logoutCopyManga() {
-    return currentAdapter().logoutCopyManga();
+
+  async importCopyMangaAccounts(accounts: CopyMangaAccountInput[]): Promise<CopyMangaAccountImportResult> {
+    const payload = accounts.map((acc) => Models.CopyMangaAccountInput.createFrom(acc));
+    return await App.ImportCopyMangaAccounts(payload);
   },
-  getIsDevMode() {
-    return currentAdapter().getIsDevMode();
-  },
-  setDevMode(enabled: boolean) {
-    return currentAdapter().setDevMode(enabled);
-  },
-  getDevInfo() {
-    return currentAdapter().getDevInfo();
-  },
-  getCopyMangaAccounts() {
-    return currentAdapter().getCopyMangaAccounts();
-  },
-  addCopyMangaAccount(username, password, token) {
-    return currentAdapter().addCopyMangaAccount(username, password, token);
-  },
-  deleteCopyMangaAccount(username) {
-    return currentAdapter().deleteCopyMangaAccount(username);
-  },
-  importCopyMangaAccounts(accounts) {
-    return currentAdapter().importCopyMangaAccounts(accounts);
+
+  subscribe(eventName: string, callback: (payload: unknown) => void): () => void {
+    if (!isWailsEnvironment()) {
+      return () => {};
+    }
+    return Events.On(eventName, (ev) => {
+      callback(ev.data);
+    });
   },
 };
