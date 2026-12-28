@@ -503,7 +503,7 @@ export default function App() {
         settingsBeforeOpenRef.current = {
           thumbnailQuality: current.thumbnailQuality,
           enableThumbnailCache: current.enableThumbnailCache,
-          sourcesSignature: computeSourcesSignature(current.librarySources),
+          sourcesSignature: computeSourcesSignature(current.librarySources ?? undefined),
         };
       }
       setSettingsDefaultTab(tab);
@@ -522,7 +522,7 @@ export default function App() {
           prev.thumbnailQuality !== current.thumbnailQuality ||
           prev.enableThumbnailCache !== current.enableThumbnailCache;
         const sourcesChanged =
-          prev.sourcesSignature !== computeSourcesSignature(current.librarySources);
+          prev.sourcesSignature !== computeSourcesSignature(current.librarySources ?? undefined);
         if (qualityChanged || sourcesChanged) {
           void queryClient.invalidateQueries({ queryKey: ["library"] });
         }
@@ -801,7 +801,7 @@ export default function App() {
                 onTogglePin={handleTogglePin}
                 onToggleCollection={setCollectionToToggle}
                 onOpenDirectory={handleOpenDirectory}
-                sources={settings?.librarySources}
+                sources={settings?.librarySources ?? undefined}
                 onlineLinksMap={onlineLinksMap}
                 onToggleAutoFollow={handleToggleAutoFollow}
                 onOpenOnlineSearch={handleOpenOnlineSearchForQuery}
@@ -890,7 +890,7 @@ export default function App() {
         open={batchLinkOpen}
         onClose={() => setBatchLinkOpen(false)}
         mangas={library}
-        sources={settings?.librarySources}
+        sources={settings?.librarySources ?? undefined}
         onLinksChanged={() => {
           void queryClient.invalidateQueries({ queryKey: ["mangaOnlineLinks"] });
           void queryClient.invalidateQueries({ queryKey: ["library"] });

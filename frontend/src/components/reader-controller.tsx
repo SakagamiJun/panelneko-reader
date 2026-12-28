@@ -530,7 +530,7 @@ export function ReaderController({
           pages={pages}
           requestMetric={requestMetric}
           rotation={rotation}
-          shortcuts={settings.shortcuts}
+          shortcuts={settings.shortcuts ?? undefined}
         />
       ) : (
         <PagedReader
@@ -548,7 +548,7 @@ export function ReaderController({
           pages={pages}
           requestMetric={requestMetric}
           rotation={rotation}
-          shortcuts={settings.shortcuts}
+          shortcuts={settings.shortcuts ?? undefined}
           spreadMode={spreadMode}
           sideClickMode={settings.readerSideClickMode || "right_next"}
           clickCenterZoom={settings.readerClickCenterZoom === true}

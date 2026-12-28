@@ -14,7 +14,7 @@ declare module "@wailsio/runtime" {
         interface CustomEvents {
             "download:progress": contracts$0.DownloadProgress;
             "download:tasks_updated": void;
-            "files:dropped": string[];
+            "files:dropped": string[] | null;
             "followed_update:check_progress": contracts$0.FollowedUpdateCheckProgress;
             "library:updated": void;
             "settings:updated": contracts$0.AppSettings;

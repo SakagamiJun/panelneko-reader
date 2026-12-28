@@ -254,7 +254,7 @@ export function ReaderTopBar({
 
           {chaptersOpen && (
             <ChapterPopover
-              chapters={manifest.chapters}
+              chapters={manifest.chapters ?? []}
               activeChapterID={activePage?.chapterID}
               onSelectChapter={onSelectChapter}
               onClose={() => setChaptersOpen(false)}

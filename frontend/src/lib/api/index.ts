@@ -1,5 +1,5 @@
 import * as App from "@bindings/github.com/sakagamijun/panelneko-reader/app";
-import * as Models from "@bindings/github.com/sakagamijun/panelneko-reader/internal/contracts/models";
+import type * as Models from "@bindings/github.com/sakagamijun/panelneko-reader/internal/contracts/models";
 import { Browser, Dialogs, Events } from "@wailsio/runtime";
 import { i18n } from "@/lib/i18n";
 import { isWailsEnvironment } from "@/lib/runtime";
@@ -51,7 +51,7 @@ export const appAdapter = {
   },
 
   async updateSettings(input: AppSettings): Promise<AppSettings> {
-    return (await App.UpdateSettings(Models.AppSettings.createFrom(input))) as unknown as AppSettings;
+    return (await App.UpdateSettings(input as unknown as Models.AppSettings)) as unknown as AppSettings;
   },
 
   async listLibraryManga(): Promise<LibraryManga[]> {
@@ -71,7 +71,7 @@ export const appAdapter = {
   },
 
   async updateReaderProgress(input: ReaderProgress): Promise<ReaderProgress> {
-    return await App.UpdateReaderProgress(Models.ReaderProgress.createFrom(input));
+    return await App.UpdateReaderProgress(input);
   },
 
   async getAppVersion(): Promise<AppVersionInfo> {
@@ -125,7 +125,7 @@ export const appAdapter = {
   },
 
   async addLibrarySource(source: LibrarySource): Promise<AppSettings> {
-    return (await App.AddLibrarySource(Models.LibrarySource.createFrom(source))) as unknown as AppSettings;
+    return (await App.AddLibrarySource(source as unknown as Models.LibrarySource)) as unknown as AppSettings;
   },
 
   async addDroppedSources(paths: string[]): Promise<DroppedSourcesResult> {
@@ -138,7 +138,7 @@ export const appAdapter = {
   },
 
   async updateLibrarySource(source: LibrarySource): Promise<AppSettings> {
-    return (await App.UpdateLibrarySource(Models.LibrarySource.createFrom(source))) as unknown as AppSettings;
+    return (await App.UpdateLibrarySource(source as unknown as Models.LibrarySource)) as unknown as AppSettings;
   },
 
   async relocateLibrarySource(sourceID: string, newPath: string): Promise<AppSettings> {
@@ -163,8 +163,7 @@ export const appAdapter = {
   },
 
   async createDownloadTasks(inputs: CreateDownloadTaskInput[]): Promise<DownloadTask[]> {
-    const payload = inputs.map((item) => Models.CreateDownloadTaskInput.createFrom(item));
-    return ((await App.CreateDownloadTasks(payload)) ?? []) as unknown as DownloadTask[];
+    return ((await App.CreateDownloadTasks(inputs)) ?? []) as unknown as DownloadTask[];
   },
 
   async pauseDownloadTask(taskID: string): Promise<void> {
@@ -200,7 +199,7 @@ export const appAdapter = {
   },
 
   async linkMangaOnline(input: MangaOnlineLink): Promise<void> {
-    await App.LinkMangaOnline(Models.MangaOnlineLink.createFrom(input));
+    await App.LinkMangaOnline(input);
   },
 
   async unlinkMangaOnline(mangaID: string): Promise<void> {
@@ -208,7 +207,7 @@ export const appAdapter = {
   },
 
   async previewMangaLink(input: MangaLinkPreviewInput): Promise<MangaLinkPreviewItem> {
-    const res = await App.PreviewMangaLink(Models.MangaLinkPreviewInput.createFrom(input));
+    const res = await App.PreviewMangaLink(input);
     return { ...res, pendingChapters: res.pendingChapters ?? [] };
   },
 
@@ -257,8 +256,7 @@ export const appAdapter = {
   },
 
   async importCopyMangaAccounts(accounts: CopyMangaAccountInput[]): Promise<CopyMangaAccountImportResult> {
-    const payload = accounts.map((acc) => Models.CopyMangaAccountInput.createFrom(acc));
-    return await App.ImportCopyMangaAccounts(payload);
+    return await App.ImportCopyMangaAccounts(accounts);
   },
 
   subscribe(eventName: string, callback: (payload: unknown) => void): () => void {
